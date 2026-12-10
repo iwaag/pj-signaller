@@ -1,0 +1,16 @@
+# Project definition (ag.project.v2) of the public signaller: the schedule service only.
+schema: ag.project.v2
+id: signaller
+name: Signaller
+devdocs: directory
+intent: "The schedule of long tasks and the notices a project posts for a person: it holds the actionable portion of a plan owned elsewhere, decides which signal is due, delivers it through WFE with receipts, and keeps the notices that pages (for example aghangout's top page) show. It decides nothing about a plan's content, about admission or about results."
+goals:
+  - A long task's schedule is visible in one place, with each action's intended time, actual delivery and receipt, and who owes the next move
+  - Projects can post notices for the person, and pages can read them (GET /api/notices)
+services:
+  schedule:
+    description: Schedule of long-task plans, signal delivery through WFE with receipts, notices for a person, and the task view at /task/<project>/<workflow>/<run> (src/schedule/README.md)
+    start: exec env BIND=0.0.0.0 python3 src/schedule/server.py
+    port: 8799
+    health: /health
+    watch: [src/schedule]

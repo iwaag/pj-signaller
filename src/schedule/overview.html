@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Recurring tasks and current work</title>
+<style>
+:root { --bg:#f6f5f1; --card:#fff; --ink:#1d1f23; --muted:#6a6f78; --line:#dedbd2; --accent:#2f5d8a; --warn:#a15c00; --warnbg:#fff3dc; --ok:#2c6e49; --okbg:#e6f3ea; --off:#8a8f98; --offbg:#eeeeeb; --bad:#a3312b; --badbg:#fbe6e4; }
+@media (prefers-color-scheme: dark) { :root { --bg:#16181c; --card:#1f2228; --ink:#e8e8e6; --muted:#9aa0aa; --line:#33373f; --accent:#8ab4e0; --warn:#f0b860; --warnbg:#3a2e14; --ok:#7fcf9c; --okbg:#173022; --off:#8a8f98; --offbg:#2a2d33; --bad:#f08a84; --badbg:#3a1c1a; } }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.5 -apple-system, "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif; }
+main { max-width: 1200px; margin: 0 auto; padding: 20px 16px 60px; }
+h1 { font-size: 20px; margin: 0 0 2px; } h2 { font-size: 15px; margin: 26px 0 8px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+a { color: var(--accent); } .muted { color: var(--muted); } .small { font-size: 13px; }
+.chip { display:inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; background: var(--offbg); color: var(--off); white-space: nowrap; }
+.chip.working { background: var(--accent); color: var(--card); } .chip.between { background: var(--okbg); color: var(--ok); }
+.chip.question, .chip.paused, .chip.trial { background: var(--warnbg); color: var(--warn); } .chip.incident { background: var(--badbg); color: var(--bad); }
+.tasks { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 12px; }
+.task { background: var(--card); border: 1px solid var(--line); border-left: 6px solid var(--line); border-radius: 8px; padding: 12px 14px; min-width: 0; }
+.task.working { border-left-color: var(--accent); } .task.between { border-left-color: var(--ok); } .task.question, .task.paused { border-left-color: var(--warn); } .task.incident { border-left-color: var(--bad); } .task.ended { opacity: .7; }
+.task h3 { margin: 0 0 4px; font-size: 16px; } .task dl { display: grid; grid-template-columns: 120px 1fr; gap: 2px 10px; margin: 8px 0 0; font-size: 14px; } .task dt { color: var(--muted); font-size: 13px; } .task dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+table { width: 100%; border-collapse: collapse; font-size: 14px; background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
+th { text-align: left; font-weight: 400; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .05em; padding: 6px 8px; }
+td { vertical-align: top; padding: 6px 8px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+@media (max-width: 760px) { table, tbody, tr, td { display: block; } thead { display: none; } td { border-top: 0; padding: 2px 8px; } tr { border-top: 1px solid var(--line); padding: 6px 0; } td::before { content: attr(data-l) ": "; color: var(--muted); font-size: 12px; } }
+.problem { color: var(--bad); }
+form { display: grid; grid-template-columns: 160px 1fr; gap: 6px 10px; align-items: center; } form input, form textarea { font: inherit; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--ink); min-width: 0; }
+@media (max-width: 600px) { form { grid-template-columns: 1fr; } }
+button { font: inherit; padding: 5px 12px; border-radius: 6px; border: 1px solid var(--accent); background: var(--accent); color: var(--card); cursor: pointer; justify-self: start; }
+</style>
+</head>
+<body>
+<main id="app"><p class="muted">Loading…</p></main>
+<script>
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]))
+const when = t => { if (!t) return '—'; const d = new Date(t); return isNaN(d) ? esc(t) : d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' }) }
+const ago = t => { if (!t) return ''; const s = Math.round((Date.now() - new Date(t)) / 1000); return isNaN(s) ? '' : s < 90 ? `${s} s ago` : s < 5400 ? `${Math.round(s / 60)} min ago` : `${(s / 3600).toFixed(1)} h ago` }
+const link = (u, t) => u ? `<a href="${esc(u)}">${esc(t ?? u)}</a>` : esc(t ?? '—')
+const phaseWord = { working: 'working', between: 'between cycles', question: 'waiting for a decision', paused: 'paused', incident: 'incident', idle: 'idle', ended: 'ended' }
+const nextText = nx => !nx ? '—' : nx.kind === 'time' ? `cycle ${nx.cycle} at ${when(nx.at)}` : nx.kind === 'event' ? `cycle ${nx.cycle} on event ${esc(nx.event)}` : nx.kind === 'free' ? `空き次第 — cycle ${nx.cycle}` : esc(nx.text || nx.kind)
+
+function task(t) {
+  const lo = t.last_outcome, L = t.live || {}, oc = (t.cycles || []).find(c => c.n === t.open_cycle)
+  const art = lo && lo.artifact ? (Array.isArray(lo.artifact) ? lo.artifact[0] : lo.artifact) : null
+  return `<div class="task ${esc(t.phase)}"><h3><a href="${esc(t.url)}">${esc(t.title)}</a></h3>
+  <div class="small muted"><code>${esc(t.id)}</code> · ${esc(t.manifest?.ref)}${t.label ? ` · <span class="chip trial">${esc(t.label)}</span>` : ''}</div>
+  <div style="margin-top:6px"><span class="chip ${esc(t.phase)}">${esc(phaseWord[t.phase] || t.phase)}</span> <span class="small">${esc(t.phase_text)}</span></div>
+  <dl>
+    <dt>確認</dt><dd>${t.looked ? `サイクル ${t.looked.through_cycle} まで確認済み（${esc(t.looked.occasion?.label)}, ${when(t.looked.at)}）・その後 ${t.since_looked} サイクル` : 'まだ確認されていない'}</dd>
+    <dt>Cycles</dt><dd>${(t.cycles || []).length ? (t.cycles[t.cycles.length - 1].n) : 0}${oc ? ` (cycle ${oc.n} open: ${link(oc.run_url, oc.run)})` : ''}</dd>
+    <dt>Latest outcome</dt><dd>${lo ? `c${lo.n}: ${esc(String(lo.outcome).slice(0, 220))}${art ? ` — ${/^https?:/.test(art) ? link(art, 'artifact') : esc(art)}` : ''}` : '<span class="muted">none yet</span>'}</dd>
+    ${oc ? `<dt>Now</dt><dd>${esc(L.situation || oc.state)}${L.worker ? ` on ${esc(L.worker)}` : ''}${L.progress ? ` · last ${esc(L.progress.op)} ${when(L.progress.at)}` : ''}${(t.work || []).map(w => ` · ${esc(w.action)} → ${link(w.child_url, w.child || w.recipient)} ${esc(w.situation || w.state)}${w.worker ? ' on ' + esc(w.worker) : ''}`).join('')} <span class="muted small">${L.live === false ? `last observation ${esc(ago(L.at))}` : `observed ${esc(ago(L.at))}`}</span></dd>` : ''}
+    <dt>Next</dt><dd>${nextText(t.next)}</dd>
+    <dt>Owes the move</dt><dd><strong>${esc(t.owner || '—')}</strong></dd>
+    <dt>Delay from</dt><dd>${esc(t.delay?.source || '—')}${t.delay?.text ? ` — ${esc(t.delay.text)}` : ''}${t.delay?.link ? ` ${link(t.delay.link, 'run')}` : ''}</dd>
+  </dl></div>`
+}
+
+function render(v) {
+  const live = v.tasks.filter(t => t.state !== 'ended'), ended = v.tasks.filter(t => t.state === 'ended')
+  document.getElementById('app').innerHTML = `
+  <h1>Recurring tasks and current work</h1>
+  <div class="muted small">installation ${esc(v.installation || '')} · as of ${when(v.at)} · <a href="/">long tasks (per run)</a></div>
+  ${(v.problems || []).map(p => `<p class="problem">${esc(p)}</p>`).join('')}
+  <h2>Recurring tasks</h2>
+  <div class="tasks">${live.map(task).join('') || '<p class="muted">None yet.</p>'}</div>
+  ${ended.length ? `<details style="margin-top:10px"><summary class="muted small">${ended.length} ended</summary><div class="tasks" style="margin-top:8px">${ended.map(task).join('')}</div></details>` : ''}
+  <h2>Queued and running work (WFE)</h2>
+  <table><thead><tr><th>Run</th><th>Kind</th><th>Situation</th><th>Queue / admission</th><th>Worker</th><th>Whose move</th></tr></thead><tbody>
+  ${v.work.map(w => `<tr><td data-l="Run">${link(w.url, w.run)}</td><td data-l="Kind">${w.recurring ? `${link(w.recurring.url, w.recurring.task)} c${w.recurring.cycle}` : esc(w.kind)}${w.long_task && !w.recurring ? ` <span class="small muted">of ${esc(w.long_task)}</span>` : ''}</td>
+    <td data-l="Situation">${esc(w.situation)}${w.progress ? `<div class="small muted">${esc(w.progress.op)} ${when(w.progress.at)}</div>` : ''}</td>
+    <td data-l="Queue">${w.queue ? `${esc(w.queue.state)} · ${esc(w.queue.admission || '—')}${w.queue.defer_until ? ` until ${when(w.queue.defer_until)}` : ''}${w.queue.reconsider ? `<div class="small">reconsider: ${esc(w.queue.reconsider)}</div>` : ''}${w.queue.decision ? `<div class="small muted">decision ${esc(w.queue.decision)}</div>` : ''}` : '—'}</td>
+    <td data-l="Worker">${esc(w.worker || w.queue?.worker || '—')}</td><td data-l="Whose move">${esc(w.waiting?.responsible || '—')}${w.waiting?.reason ? `<div class="small muted">${esc(String(w.waiting.reason).slice(0, 160))}</div>` : ''}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">Nothing is queued or running.</td></tr>'}
+  </tbody></table>
+  <h2>Warden's recent admission decisions</h2>
+  <table><thead><tr><th>When</th><th>Decision</th><th>Run</th><th>Worker</th><th>Reason</th></tr></thead><tbody>
+  ${v.decisions.map(d => `<tr><td data-l="When">${when(d.at)}</td><td data-l="Decision"><strong>${esc(d.action)}</strong> <span class="small muted">#${esc(d.id)} ${esc(d.by)}</span>${d.reconsider ? `<div class="small">reconsider: ${esc(d.reconsider)}</div>` : ''}</td>
+    <td data-l="Run">${link(d.url, d.run)}${d.recurring ? ` <span class="chip">${esc(d.recurring.task)} c${d.recurring.cycle}</span>` : ''}</td><td data-l="Worker">${esc(d.worker || '—')}</td><td data-l="Reason" class="small">${esc(d.reason || '')}</td></tr>`).join('') || '<tr><td colspan="5" class="muted">No recorded decision.</td></tr>'}
+  </tbody></table>
+  <h2>New recurring task</h2>
+  <div class="task"><p class="small muted">Created idle: nothing runs until you press Start on its page. The manifest version is resolved now and kept; each cycle is claimed on the manifest's latest accepted version.</p>
+  <form id="create" onsubmit="create(event)">
+    <label>Id</label><input name="id" placeholder="e.g. voxelarts-cycles" required pattern="[a-z][a-z0-9-]{1,47}">
+    <label>Title</label><input name="title" required>
+    <label>Objective</label><textarea name="objective" rows="2" required></textarea>
+    <label>Manifest</label><input name="manifest" placeholder="<id>@v<N> (accepted)" required>
+    <label>For (person)</label><input name="person" placeholder="optional: the installation's person is used">
+    <label>Label</label><input name="label" placeholder="optional, e.g. P5 trial">
+    <label>Acting as</label><input name="by" required>
+    <span></span><button>Create (idle)</button>
+  </form><div id="cmsg" class="small"></div></div>`
+  try { const b = localStorage.getItem('signaller.by'); if (b) document.querySelector('#create [name=by]').value = b } catch {}
+}
+
+async function create(e) {
+  e.preventDefault()
+  const f = Object.fromEntries(new FormData(e.target).entries())
+  try { localStorage.setItem('signaller.by', f.by) } catch {}
+  const r = await fetch('/api/recurring', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(f) })
+  const d = await r.json().catch(() => ({}))
+  if (r.ok) location.href = d.url
+  else document.getElementById('cmsg').innerHTML = `<span class="problem">${esc(d.error || r.status)}</span>`
+}
+
+async function load() {
+  if (document.activeElement && document.activeElement.closest && document.activeElement.closest('form')) return
+  const r = await fetch('/api/overview'); render(await r.json())
+}
+load(); setInterval(load, 15000)
+</script>
+</body>
+</html>

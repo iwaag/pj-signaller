@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Long task</title>
+<style>
+:root { --bg:#f6f5f1; --card:#fff; --ink:#1d1f23; --muted:#6a6f78; --line:#dedbd2; --accent:#2f5d8a; --warn:#a15c00; --warnbg:#fff3dc; --ok:#2c6e49; --okbg:#e6f3ea; --off:#8a8f98; --offbg:#eeeeeb; --bad:#a3312b; --badbg:#fbe6e4; }
+@media (prefers-color-scheme: dark) { :root { --bg:#16181c; --card:#1f2228; --ink:#e8e8e6; --muted:#9aa0aa; --line:#33373f; --accent:#8ab4e0; --warn:#f0b860; --warnbg:#3a2e14; --ok:#7fcf9c; --okbg:#173022; --off:#8a8f98; --offbg:#2a2d33; --bad:#f08a84; --badbg:#3a1c1a; } }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.5 -apple-system, "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif; }
+main { max-width: 1040px; margin: 0 auto; padding: 20px 16px 60px; }
+h1 { font-size: 20px; margin: 0 0 2px; } h2 { font-size: 15px; margin: 28px 0 8px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+a { color: var(--accent); } .muted { color: var(--muted); } .small { font-size: 13px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; margin: 10px 0; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 10px; }
+.grid .card { margin: 0; }
+.label { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin-bottom: 4px; }
+.chip { display:inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; background: var(--offbg); color: var(--off); white-space: nowrap; }
+.chip.ok { background: var(--okbg); color: var(--ok); } .chip.warn { background: var(--warnbg); color: var(--warn); } .chip.bad { background: var(--badbg); color: var(--bad); } .chip.live { background: var(--accent); color: var(--card); }
+.owes { border-left: 5px solid var(--ok); } .owes.you { border-left-color: var(--warn); background: var(--warnbg); }
+pre.words { white-space: pre-wrap; word-break: break-word; margin: 0; font: inherit; }
+.action { border-left: 5px solid var(--line); } .action.dispatched, .action.claiming { border-left-color: var(--accent); } .action.done, .action.delivered { border-left-color: var(--ok); }
+.action.superseded, .action.stopped { border-left-color: var(--off); opacity: .85; } .action.failed { border-left-color: var(--bad); }
+.action h3 { margin: 0 0 6px; font-size: 16px; display:flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+dl { display: grid; grid-template-columns: 170px 1fr; gap: 3px 12px; margin: 6px 0 0; } dt { color: var(--muted); font-size: 13px; } dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 600px) { dl { grid-template-columns: 1fr; } dt { margin-top: 6px; } }
+.tl { list-style: none; margin: 0; padding: 0; } .tl li { display: grid; grid-template-columns: 150px 130px 1fr; gap: 10px; padding: 6px 0; border-top: 1px solid var(--line); font-size: 14px; }
+.tl li:first-child { border-top: 0; } .tl .when { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 13px; } .tl .who { font-weight: 600; overflow-wrap: anywhere; }
+.tl .plan { background: var(--okbg); margin: 0 -8px; padding: 6px 8px; border-radius: 6px; }
+@media (max-width: 700px) { .tl li { grid-template-columns: 1fr; gap: 0; } }
+.problem { color: var(--bad); }
+.waits { border-left: 5px solid var(--accent); } .waits table { width: 100%; border-collapse: collapse; font-size: 14px; } .waits th { text-align: left; font-weight: 400; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .05em; padding: 2px 10px 4px 0; }
+.waits td { vertical-align: top; padding: 6px 10px 6px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+@media (max-width: 700px) { .waits table, .waits tbody, .waits tr, .waits td { display: block; } .waits thead { display: none; } .waits td { border-top: 0; padding: 2px 0; } .waits tr { border-top: 1px solid var(--line); padding: 6px 0; } .waits td::before { content: attr(data-l) ": "; color: var(--muted); font-size: 12px; } }
+.check { border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; margin: 4px 0; } .check ol { margin: 4px 0 0 18px; padding: 0; font-size: 13px; } .check li { margin: 2px 0; }
+</style>
+</head>
+<body>
+<main id="app"><p class="muted">Loading…</p></main>
+<script>
+const key = decodeURIComponent(location.pathname.replace(/^\/task\//, '').replace(/\/$/, ''))
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]))
+const when = t => { if (!t) return '—'; const d = new Date(t); return isNaN(d) ? esc(t) : d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' }) }
+const dur = (a, b) => { if (!a || !b) return ''; const s = Math.round((new Date(b) - new Date(a)) / 1000); return isNaN(s) ? '' : s < 90 ? `${s}s` : s < 5400 ? `${Math.round(s / 60)}m` : `${(s / 3600).toFixed(1)}h` }
+const tone = { scheduled: '', claiming: 'live', dispatched: 'live', done: 'ok', delivered: 'ok', superseded: '', stopped: 'warn', failed: 'bad' }
+const stateWord = { scheduled: 'scheduled', claiming: 'being released', dispatched: 'requested — in flight', done: 'result back', delivered: 'delivered', superseded: 'superseded — never requested', stopped: 'stopped', failed: 'not delivered' }
+const trig = a => a.trigger.at ? `${when(a.trigger.at)}${a.trigger.from ? ` (${esc(a.trigger.from)})` : ''}` : a.trigger.event ? `when event <code>${esc(a.trigger.event)}</code> happens` : 'at once'
+
+const secs = n => n == null ? '—' : n < 90 ? `${n} s` : n < 5400 ? `${Math.round(n / 60)} min` : `${(n / 3600).toFixed(1)} h`
+const rule = c => c.at ? `at ${when(c.at)}` : `${secs(c.interval)} after ${{ start: 'the work actually starts', request: 'the request', 'hand-over': 'the hand-over' }[c.base] || esc(c.base)}`
+const checkChip = { waiting: ['', 'clock not started'], pending: ['live', 'looking again'], satisfied: ['ok', 'resolved'], closed: ['', 'closed'] }
+const fenceWord = { 'owed-turn': 'ponderer had been told something it had not read yet (its turn on it could change the plan)', 'open-turn': 'ponderer’s turn was open (it could still change the plan)', revision: 'the run had a newer revision than the plan signaller held', held: 'the task’s run was held' }
+
+function check(c) {
+  const [tn, word] = checkChip[c.state] || ['', c.state]
+  const first = c.log.find(l => l.kind === 'check')
+  const lines = []
+  lines.push(`<strong>${c.name === 'result' ? 'the final result' : `milestone <code>${esc(c.name)}</code>`}</strong> from <strong>${esc(c.producer)}</strong> <span class="chip ${tn}">${word}</span>${c.for_action ? ` <span class="muted small">needed for ${esc(c.for_action)}</span>` : ''}`)
+  if (c.why) lines.push(`<div class="small">${esc(c.why)}</div>`)
+  lines.push(`<div class="small"><span class="muted">Agreed time to look again:</span> ${rule(c)}${c.planned_at ? ` → planned ${when(c.planned_at)}` : c.state === 'waiting' ? ' <span class="muted">(the clock starts with the work, so time awaiting admission does not count against the worker)</span>' : ''}${first ? ` · <span class="muted">first check actually ran</span> ${when(first.at)} <span class="muted">(${dur(first.planned_at, first.at) || '0s'} after planned)</span>` : ''}</div>`)
+  if (c.state === 'pending') lines.push(`<div class="small"><span class="muted">Next check:</span> <strong>${when(c.next_check)}</strong>${c.owner ? ` · <span class="muted">next owner:</span> <strong>${esc(c.owner)}</strong>` : ''}</div>`)
+  if (c.state === 'satisfied') lines.push(`<div class="small"><span class="chip ok">received ${when(c.satisfied_at)}</span> ${esc(c.finding)} · no check pending</div>`)
+  if (c.state === 'closed') lines.push(`<div class="small"><span class="muted">Closed ${when(c.closed?.at)} by ${esc(c.closed?.by)}:</span> ${esc(c.closed?.reason)} · history kept, no check pending</div>`)
+  if (c.log.length) lines.push(`<ol>${c.log.map(l => `<li><span class="muted">${when(l.at)}</span> <strong>${esc(l.kind)}${l.kind === 'check' ? ` ${l.n}` : ''}</strong>${l.case ? ` <span class="chip">${esc(l.case)}</span>` : ''} ${esc(l.finding)}${l.owner && l.kind === 'check' ? ` <span class="muted">Next owner:</span> ${esc(l.owner)}.` : ''}${l.next_at ? ` <span class="muted">Looks again</span> ${when(l.next_at)}.` : ''}${l.receipt ? ` <span class="muted small">receipt ${esc(l.receipt)}</span>` : ''}</li>`).join('')}</ol>`)
+  if (c.reports.length) lines.push(`<div class="small" style="margin-top:4px"><span class="muted">Reports under this milestone: ${c.reports.length} post${c.reports.length === 1 ? '' : 's'}; ponderer told ${c.told_ponderer} time${c.told_ponderer === 1 ? '' : 's'}.</span>${c.reports.map(r => `<br>${when(r.at)} <span class="chip ${r.kind === 'report-repeat' ? '' : r.state === 'delivered' ? 'ok' : 'warn'}">${r.kind === 'report-repeat' ? 'repeat — evidence only' : r.kind === 'report-update' ? `update — ${esc(r.state)}` : `first — ${esc(r.state)}`}</span> ${esc(r.text.slice(0, 220))}${r.text.length > 220 ? '…' : ''} <span class="muted">receipt ${esc(r.receipt)}</span>`).join('')}</div>`)
+  return `<div class="check">${lines.join('')}</div>`
+}
+
+function action(a, t) {
+  const c = a.child, rows = []
+  const add = (k, v) => { if (v) rows.push(`<dt>${k}</dt><dd>${v}</dd>`) }
+  add('Responsible', `<strong>${esc(a.recipient)}</strong>${a.kind === 'wake' ? ' (wakes the task’s run)' : ''}`)
+  add('Scheduled trigger', trig(a) + (a.after?.length ? ` · after ${a.after.map(esc).join(', ')}` : ''))
+  add('Authorized by', `plan ${esc(a.revision)}${a.first_revision !== a.revision ? ` (first in ${esc(a.first_revision)})` : ''}${a.current ? '' : ` <span class="chip">not in the current plan ${esc(t.revision)}</span>`}`)
+  if (a.eligible_at) add('Became due', when(a.eligible_at))
+  if (a.note) add('Now', esc(a.note))
+  if (a.can_wait) add('May it wait? (ponderer)', `Yes — ${esc(a.can_wait.why)}<br><span class="muted">Start when:</span> ${esc(a.can_wait.resume)}`)
+  const behind = a.timing?.behind || []
+  if (behind.length) add('Behind the plan’s turn', behind.map(f => `${fenceWord[f.why] || esc(f.why)}: ${when(f.since)} → ${f.until ? `${when(f.until)} <strong>(${secs(f.seconds ?? Math.round((new Date(f.until) - new Date(f.since)) / 1000))})</strong>` : '<span class="chip warn">still waiting</span> signaller looks again every few seconds and releases it when the turn ends'}`).join('<br>'))
+  if (a.delivered_at) add('Actually requested', `${when(a.delivered_at)}${a.intended && a.trigger.at ? ` <span class="muted">(${dur(a.trigger.at, a.delivered_at)} after the intended time)</span>` : ''} <span class="muted small">receipt ${esc(a.receipt)}</span>`)
+  if (c) {
+    add('Run', `<a href="${esc(c.url)}">${esc(c.run)}</a> ${a.child_status ? `— ${esc(a.child_status)}` : ''}`)
+    const adm = (c.admission || []).map(d => `${esc(d.by)}: <strong>${esc(d.action)}</strong>${d.worker ? ` on ${esc(d.worker)}` : ''} at ${when(d.at)} — ${esc(d.reason || '')}`).join('<br>')
+    add('Admission (warden)', adm || (c.first_attempt ? 'admitted by its run’s standing decision' : '<span class="chip warn">queued, no decision yet</span>'))
+    add('Work actually started', c.first_attempt ? `${when(c.first_attempt)} on ${esc(c.node || '?')} <span class="muted">(${dur(a.delivered_at, c.first_attempt)} after the request; ${c.attempts} attempt${c.attempts === 1 ? '' : 's'})</span>` : 'not yet')
+    const tm = a.timing || {}
+    if (tm.awaiting_admission != null || tm.awaiting_worker != null) add('Where the time went', `behind ponderer’s open turn <strong>${secs(behind.filter(f => f.why === 'open-turn' || f.why === 'owed-turn').reduce((n, f) => n + (f.seconds || 0), 0))}</strong> · release and delivery <strong>${secs(tm.due_to_request == null ? null : Math.max(0, tm.due_to_request - behind.reduce((n, f) => n + (f.seconds || 0), 0)))}</strong> · awaiting admission <strong>${secs(tm.awaiting_admission)}</strong> · awaiting the worker <strong>${secs(tm.awaiting_worker)}</strong>`)
+    if (tm.deferred?.length) add('Deferred by warden', tm.deferred.map(d => `${when(d.at)}: ${esc(d.reason)} — <strong>reconsidered ${esc(d.until || 'on the next coordination turn')}</strong>`).join('<br>'))
+    if (a.meanwhile?.length) add('Admitted meanwhile', a.meanwhile.map(d => `${when(d.at)} <strong>${esc(d.action)}</strong> <a href="${esc(d.url)}">${esc(d.run)}</a>${d.worker ? ` on ${esc(d.worker)}` : ''} — ${esc((d.reason || '').slice(0, 260))}`).join('<br>'))
+    if (c.incidents?.length) add('Interruptions of the run', c.incidents.map(x => `${when(x.at)} held <strong>${esc(x.hold)}</strong> (attempt ${esc(x.attempt)}) — ${x.lifted ? `continued ${when(x.lifted.at)} by <strong>${esc(x.lifted.by)}</strong>${x.lifted.op === 'run.recover' ? ` (recovery${x.lifted.incident ? `, incident <code>${esc(x.lifted.incident)}</code>` : ''}${x.lifted.agent ? `, <a href="${esc(x.lifted.agent_url)}">${esc(x.lifted.agent)}</a>` : ''})` : ' (WFE’s own continuation; no recovery incident recorded)'}: <span class="muted">${esc(x.lifted.reason)}</span>` : '<span class="chip warn">not continued yet</span> recovery is Observer’s to assign (warden’s recovery workflow)'}`).join('<br>'))
+    if (c.questions?.length) add('Open questions there', c.questions.map(q => `${esc(q.id)} to ${esc(q.to)}: ${esc(q.text)}`).join('<br>'))
+  }
+  add('Expected result', esc(a.expects))
+  if (a.checks?.length) add('Expected reports', a.checks.map(check).join(''))
+  if (a.result) add('Result', `${when(a.result.at)}${a.current ? '' : ` <span class="chip warn">for the objective of ${esc(a.revision)}, which the plan has left</span>`}<br>${esc(a.result.text)}`)
+  if (a.disposition) add('ponderer’s judgment', `<strong>${esc(a.disposition.kind)}</strong> — ${esc(a.disposition.note)}`)
+  if (a.outstanding) add('Outstanding', `waiting for ${esc(a.outstanding.waiting_for)} from ${esc(a.outstanding.from)}; last known: ${esc(a.outstanding.last_known)}`)
+  if (a.in_flight) add('After the plan changed', `${esc(a.in_flight.by)}: <strong>${esc(a.in_flight.disposition)}</strong> — ${esc(a.in_flight.reason)}${a.in_flight.disposition === 'request-stop' ? (a.state === 'stopped' ? ' <span class="chip ok">stop confirmed by the worker’s state</span>' : a.in_flight.stop?.requested ? ` <span class="chip warn">stop requested ${when(a.in_flight.stop.requested)}, not confirmed yet</span>` : ' <span class="chip warn">stop not delivered yet</span>') : ''}`)
+  if (a.superseded) add('Why it was superseded', `plan ${esc(a.superseded.by)}, ${when(a.superseded.at)}: ${esc(a.superseded.reason)}<br><span class="muted">No run was created for it.</span>`)
+  if (a.error && a.state !== 'done') add('Last delivery error', `<span class="problem">${esc(a.error)}</span>`)
+  add('Then', esc(a.next))
+  return `<div class="card action ${a.state}"><h3>${esc(a.id)} <span class="chip ${tone[a.state] || ''}">${stateWord[a.state] || esc(a.state)}</span></h3><dl>${rows.join('')}</dl></div>`
+}
+
+function render(t) {
+  document.title = `Long task · ${t.run}`
+  const you = (t.owes || []).filter(o => o.person)
+  const others = (t.owes || []).filter(o => !o.person)
+  const d = t.decision || {}
+  const cur = t.actions.filter(a => a.current), old = t.actions.filter(a => !a.current)
+  const st = { active: 'live', ending: 'warn', done: 'ok', cancelled: '' }[t.status] || ''
+  document.getElementById('app').innerHTML = `
+  ${t.recurring ? `<div class="card owes" style="margin:0 0 10px"><strong>Cycle ${t.recurring.cycle} of the recurring task <a href="${esc(t.recurring.url)}">${esc(t.recurring.task)}</a></strong> <span class="muted small">— manifest ${esc(t.recurring.manifest)}, receipt <code>${esc(t.recurring.receipt)}</code>. The task's page shows every cycle, what comes next and who owes it.</span></div>` : ''}
+  <h1>Long task <a href="${esc(t.url)}">${esc(t.run)}</a> <span class="chip ${st}">${esc(t.status)}</span> <span class="chip">plan ${esc(t.revision)}</span></h1>
+  <div class="muted small">ponderer owns the plan · signaller the schedule · warden admission · the working project its result. Read ${when(t.at)}; refreshes by itself.${t.wfe?.hold ? ` <span class="chip warn">run held: ${esc(t.wfe.hold)}</span>` : ''}</div>
+  ${(t.problems || []).map(p => `<p class="problem">${esc(p)}</p>`).join('')}
+  <div class="card owes ${you.length ? 'you' : ''}">
+    <div class="label">Is a decision yours?</div>
+    ${you.length ? you.map(o => `<div><strong>Yes — ${esc(o.who)} is asked for ${esc(o.what)}</strong> <span class="muted small">(since ${when(o.since)})</span><pre class="words">${esc(o.text)}</pre><a href="${esc(o.where)}">Answer in the run</a></div>`).join('<hr>') : '<strong>No.</strong> Nothing is asked of you now.'}
+    ${others.length ? `<div class="small" style="margin-top:8px"><span class="muted">Next move:</span> ${others.map(o => `<strong>${esc(o.who)}</strong> — ${esc(o.what)}${o.since ? ` <span class="muted">(since ${when(o.since)})</span>` : ''}`).join(' · ')}</div>` : ''}
+  </div>
+  ${t.waits?.length ? `<div class="card waits"><div class="label">What the task waits for now</div><table><thead><tr><th>Expected event</th><th>Last fact</th><th>Next owner</th><th>Looked at again</th></tr></thead><tbody>
+    ${t.waits.map(w => `<tr><td data-l="Expected event"><strong>${esc(w.expected)}</strong><br><span class="muted small">action ${esc(w.action)}${w.for && w.for !== w.action ? `, needed for ${esc(w.for)}` : ''}</span></td>
+      <td data-l="Last fact">${esc(w.last_fact || '—')}${w.as_of ? ` <span class="muted small">(checked ${when(w.as_of)})</span>` : ''}${w.incident ? `<br><span class="chip warn">held: ${esc(w.incident.hold)} since ${when(w.incident.at)}</span> <a href="${esc(w.child_url)}">the run</a>` : ''}</td>
+      <td data-l="Next owner"><strong>${esc(w.owner || '—')}</strong></td>
+      <td data-l="Looked at again">${w.check_at ? `<strong>${when(w.check_at)}</strong> by signaller${w.checks_run ? ` <span class="muted small">(${w.checks_run} check${w.checks_run === 1 ? '' : 's'} so far)</span>` : ''}` : `<span class="muted">${esc(w.check_rule || '—')}</span>`}</td></tr>`).join('')}
+    </tbody></table></div>` : ''}
+  <div class="grid">
+    <div class="card"><div class="label">The wish, as it was said${t.person ? ` (${esc(t.person)})` : ''}</div><pre class="words">${esc(t.wish ?? 'not readable from WFE just now')}</pre></div>
+    <div class="card"><div class="label">Current objective (plan ${esc(t.revision)})</div><pre class="words">${esc(t.objective)}</pre>
+      ${t.first_result ? `<div class="label" style="margin-top:10px">First useful result</div>${esc(t.first_result)}${t.producer ? ` <span class="muted">— from ${esc(t.producer)}</span>` : ''}` : ''}
+      ${t.informs ? `<div class="label" style="margin-top:10px">The decision it informs</div>${esc(t.informs)}` : ''}</div>
+  </div>
+  <div class="card"><div class="label">Latest decision and why (${esc(d.by || 'ponderer')})</div><strong>${esc(d.text)}</strong><br>Because: ${esc(d.reason)}
+    ${d.evidence?.length ? `<div class="small muted">Evidence: ${d.evidence.map(esc).join(' · ')}</div>` : ''}${d.delegation ? `<div class="small muted">Extent of the person’s delegation: ${esc(d.delegation)}</div>` : ''}
+    <div style="margin-top:8px"><span class="label">What happens next</span><br>${esc(t.next?.text)}</div>
+    ${t.next_decision ? `<div class="small" style="margin-top:6px"><span class="muted">Next decision:</span> ${esc(t.next_decision)}</div>` : ''}
+    ${t.proposals?.length ? `<div class="small" style="margin-top:6px"><span class="muted">Possibilities not scheduled (proposals only):</span><ul style="margin:2px 0 0 18px;padding:0">${t.proposals.map(p => `<li>${esc(typeof p === 'string' ? p : JSON.stringify(p))}</li>`).join('')}</ul></div>` : ''}
+  </div>
+  <h2>Actions of the current plan</h2>
+  ${cur.length ? cur.map(a => action(a, t)).join('') : '<p class="muted">The current plan schedules nothing.</p>'}
+  ${old.length ? `<h2>From earlier plans</h2>${old.map(a => action(a, t)).join('')}` : ''}
+  <h2>History</h2>
+  <div class="card"><ul class="tl">${t.timeline.map(e => `<li class="${/^plan r/.test(e.kind) ? 'plan' : ''}"><span class="when">${when(e.at)}</span><span class="who">${esc(e.who)}</span><span><strong>${esc(e.kind)}</strong>${e.action ? ` <span class="chip">${esc(e.action)}${e.revision ? ` · ${esc(e.revision)}` : ''}</span>` : ''} ${e.url ? `<a href="${esc(e.url)}">${esc(e.text)}</a>` : esc(e.text)}
+    ${e.effects ? `<div class="small muted">${Object.entries(e.effects).map(([k, v]) => `${esc(k)}: ${v.map(x => esc(typeof x === 'string' ? x : x.event ? `${x.action}/${x.event} ${x.effect}` : `${x.id} (${x.disposition})`)).join(', ')}`).join(' · ')}</div>` : ''}
+    ${e.evidence?.length ? `<div class="small muted">evidence: ${e.evidence.map(esc).join(' · ')}</div>` : ''}${e.receipt ? `<div class="small muted">receipt ${esc(e.receipt)}</div>` : ''}</span></li>`).join('')}</ul></div>
+  <p class="small muted">Data: <a href="/api/tasks/${esc(t.run)}">/api/tasks/${esc(t.run)}</a> — the plan handed to signaller, its signal receipts, and WFE’s records of the run and its children.</p>`
+}
+
+async function load() {
+  try {
+    const r = await fetch(`/api/tasks/${key}`)
+    const t = await r.json()
+    if (!r.ok) { document.getElementById('app').innerHTML = `<h1>Long task ${esc(key)}</h1><p class="problem">${esc(t.error || r.status)}</p>`; return }
+    render(t)
+  } catch (e) { /* keep the last rendering; the next refresh tries again */ }
+}
+load(); setInterval(load, 10000)
+</script>
+</body>
+</html>

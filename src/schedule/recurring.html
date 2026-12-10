@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Recurring task</title>
+<style>
+:root { --bg:#f6f5f1; --card:#fff; --ink:#1d1f23; --muted:#6a6f78; --line:#dedbd2; --accent:#2f5d8a; --warn:#a15c00; --warnbg:#fff3dc; --ok:#2c6e49; --okbg:#e6f3ea; --off:#8a8f98; --offbg:#eeeeeb; --bad:#a3312b; --badbg:#fbe6e4; }
+@media (prefers-color-scheme: dark) { :root { --bg:#16181c; --card:#1f2228; --ink:#e8e8e6; --muted:#9aa0aa; --line:#33373f; --accent:#8ab4e0; --warn:#f0b860; --warnbg:#3a2e14; --ok:#7fcf9c; --okbg:#173022; --off:#8a8f98; --offbg:#2a2d33; --bad:#f08a84; --badbg:#3a1c1a; } }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.5 -apple-system, "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif; }
+main { max-width: 1040px; margin: 0 auto; padding: 20px 16px 60px; }
+h1 { font-size: 20px; margin: 0 0 2px; } h2 { font-size: 15px; margin: 28px 0 8px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+a { color: var(--accent); } .muted { color: var(--muted); } .small { font-size: 13px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; margin: 10px 0; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 10px; } .grid .card { margin: 0; }
+.label { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin-bottom: 4px; }
+.chip { display:inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; background: var(--offbg); color: var(--off); white-space: nowrap; }
+.chip.working { background: var(--accent); color: var(--card); } .chip.between, .chip.ended-ok { background: var(--okbg); color: var(--ok); }
+.chip.question, .chip.paused { background: var(--warnbg); color: var(--warn); } .chip.incident { background: var(--badbg); color: var(--bad); }
+.phase { border-left: 6px solid var(--line); } .phase.working { border-left-color: var(--accent); } .phase.between { border-left-color: var(--ok); }
+.phase.question, .phase.paused { border-left-color: var(--warn); background: var(--warnbg); } .phase.incident { border-left-color: var(--bad); background: var(--badbg); }
+dl { display: grid; grid-template-columns: 170px 1fr; gap: 3px 12px; margin: 6px 0 0; } dt { color: var(--muted); font-size: 13px; } dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 600px) { dl { grid-template-columns: 1fr; } dt { margin-top: 6px; } }
+.cycle { border-left: 5px solid var(--line); } .cycle.ended { border-left-color: var(--ok); } .cycle.running, .cycle.requested, .cycle.claimed { border-left-color: var(--accent); }
+.cycle.incomplete, .cycle.failed { border-left-color: var(--bad); } .cycle.cancelled { border-left-color: var(--off); }
+.cycle h3 { margin: 0 0 6px; font-size: 16px; display:flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.controls { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; } .controls input[type=text] { min-width: 0; flex: 1 1 200px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--ink); font: inherit; }
+button { font: inherit; padding: 5px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--ink); cursor: pointer; } button.primary { background: var(--accent); color: var(--card); border-color: var(--accent); }
+button:disabled { opacity: .45; cursor: default; }
+pre.words { white-space: pre-wrap; word-break: break-word; margin: 0; font: inherit; } details summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+.log { list-style: none; margin: 0; padding: 0; } .log li { display: grid; grid-template-columns: 150px 110px 1fr; gap: 10px; padding: 5px 0; border-top: 1px solid var(--line); font-size: 14px; }
+.log li:first-child { border-top: 0; } .log .when { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+@media (max-width: 700px) { .log li { grid-template-columns: 1fr; gap: 0; } }
+.problem { color: var(--bad); } #msg { min-height: 1.5em; }
+</style>
+</head>
+<body>
+<main id="app"><p class="muted">Loading…</p></main>
+<script>
+const id = decodeURIComponent(location.pathname.replace(/^\/recurring\//, '').replace(/\/$/, ''))
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]))
+const when = t => { if (!t) return '—'; const d = new Date(t); return isNaN(d) ? esc(t) : d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' }) }
+const ago = t => { if (!t) return ''; const s = Math.round((Date.now() - new Date(t)) / 1000); return isNaN(s) ? '' : s < 90 ? `${s} s ago` : s < 5400 ? `${Math.round(s / 60)} min ago` : `${(s / 3600).toFixed(1)} h ago` }
+const link = (u, t) => u ? `<a href="${esc(u)}">${esc(t ?? u)}</a>` : esc(t ?? '—')
+const arts = a => !a ? '—' : (Array.isArray(a) ? a : [a]).map(x => /^https?:/.test(String(x)) ? link(x) : esc(x)).join('<br>')
+const phaseWord = { working: 'working', between: 'between cycles', question: 'waiting for a decision', paused: 'paused', incident: 'incident', idle: 'idle', ended: 'ended' }
+const cycleWord = { claimed: 'claimed — being requested', requested: 'requested — awaiting its start', running: 'in progress', incomplete: 'run ended without a hand-over', ended: 'settled', cancelled: 'cancelled', failed: 'could not be requested' }
+const nextText = nx => {
+  if (!nx) return '—'
+  if (nx.kind === 'time') { const s = Math.round((new Date(nx.at) - Date.now()) / 1000); return `cycle ${nx.cycle} at <strong>${when(nx.at)}</strong> <span class="muted small">(${s > 0 ? (s < 90 ? `in ${s} s` : `in ${Math.round(s / 60)} min`) : 'due'})</span>${nx.why ? `<div class="small">${esc(nx.why)}</div>` : ''}` }
+  if (nx.kind === 'event') return `cycle ${nx.cycle} when event <code>${esc(nx.event)}</code> is delivered`
+  if (nx.kind === 'free') return `空き次第（クラスターが空いたら次のサイクル） <span class="muted small">cycle ${nx.cycle} as soon as the cluster is free</span>${nx.why ? `<div class="small">${esc(nx.why)}</div>` : ''}`
+  return esc(nx.text || nx.kind)
+}
+let last = null, lastMsg = ''
+let by = (() => { try { return localStorage.getItem('signaller.by') || '' } catch { return '' } })()
+
+async function act(op, body) {
+  const who = (document.getElementById('by')?.value || '').trim()
+  if (!who) { document.getElementById('msg').innerHTML = '<span class="problem">Say who acts (your name) first.</span>'; return }
+  try { localStorage.setItem('signaller.by', who) } catch {}
+  by = who
+  if (op === 'end' && !confirm(`End ${id}? Future cycles are suppressed; history stays readable.`)) return
+  if (op === 'run' && body.on && last?.run?.finish_proposed && !confirm(`ponderer proposed to finish: ${last.run.finish_proposed}\nResuming ends the task. Continue?`)) return
+  if (op === 'run' && body.on && last?.run?.finish_proposed) body.confirm_finish = true
+  const r = await fetch(`/api/recurring/${encodeURIComponent(id)}/${op}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, by: who }) })
+  const d = await r.json().catch(() => ({}))
+  lastMsg = document.getElementById('msg').innerHTML = r.ok ? `<span class="muted">${esc(op === 'run' ? (body.on ? 'run' : 'stop') : op)}: ${esc(d.effect || 'done')} ${when(new Date().toISOString())}</span>` : `<span class="problem">${esc(op)} refused: ${esc(d.error || r.status)}</span>`
+  load()
+}
+
+function controls(v) {
+  const s = v.state, open = v.open_cycle != null, nx = v.next || {}
+  const canStart = (s === 'idle' || ((s === 'active' || (s === 'paused' && nx.kind === 'decision')) && !open && ['decision', 'start'].includes(nx.kind)))
+  const decision = nx.kind === 'decision' && s !== 'ended'
+    ? `<div class="card" id="decision" style="border-color:var(--accent)"><div class="label">Waiting for ${esc(nx.who)}'s decision — cycle ${esc(nx.cycle)}${nx.opened ? ` <span class="muted small">since ${when(nx.opened.at)} (${esc(nx.opened.kind)} #${esc(nx.opened.seq)})</span>` : ''}</div>
+      <p>${esc(nx.text)}</p>
+      <p class="small muted">${s === 'paused' ? 'The task is paused. <strong>Start next cycle</strong> answers the decision and runs the task again; <strong>End</strong> ends it; <strong>Resume</strong> only turns the task on, and the decision stays.' : '<strong>Start next cycle</strong> or <strong>End</strong> answers it.'}</p></div>`
+    : ''
+  return `${decision}<div class="card"><div class="label">Controls</div>
+  <div class="controls"><label class="small muted">acting as <input type="text" id="by" value="${esc(by)}" placeholder="your name" style="max-width:160px"></label>
+    <input type="text" id="note" placeholder="note for the next cycle, or the reason for a pause or end (optional)"></div>
+  <div class="controls" style="margin-top:8px">
+    <button class="primary" ${canStart ? '' : 'disabled'} onclick="act('start', {note: document.getElementById('note').value || undefined})">Start${s === 'idle' ? '' : ' next cycle'}</button>
+    <button ${s === 'active' ? '' : 'disabled'} title="Stop: the cycle in flight finishes; no new one is issued" onclick="act('run', {on: false, reason: document.getElementById('note').value || undefined})">Pause</button>
+    <button ${s === 'paused' ? '' : 'disabled'} title="Run: the next cycle comes at its own time${v.run?.finish_proposed ? ' — ponderer proposed to finish: resuming ends the task' : ''}" onclick="act('run', {on: true})">Resume</button>
+    <button ${s === 'ended' ? 'disabled' : ''} onclick="act('end', {reason: document.getElementById('note').value || undefined})">End</button>
+  </div>
+  ${open && s === 'paused' ? `<p class="small">Cycle ${v.open_cycle} was already claimed when the task was paused: it is in flight. Its run's own controls decide what becomes of it (stop, cancel or let it finish): ${link(v.cycles.find(c => c.n === v.open_cycle)?.run_url, 'open its run')}. Its outcome is shown below when it comes; nothing further is claimed until you resume.</p>` : ''}
+  <div id="msg" class="small"></div></div>`
+}
+
+function live(v) {
+  if (v.open_cycle == null) return ''
+  const L = v.live || {}, c = v.cycles.find(x => x.n === v.open_cycle) || {}
+  const who = L.attempt_open ? `ponderer (${esc(L.worker || L.last_host || 'its node')})` : null
+  const prog = L.progress ? `${esc(L.progress.op)} ${when(L.progress.at)}` : 'nothing reported yet'
+  const kids = (v.work || []).map(w => `<li><strong>${esc(w.action)}</strong> → ${esc(w.recipient)} ${w.child ? link(w.child_url, w.child) : ''} — ${esc(w.situation || w.state)}${w.worker ? ` on ${esc(w.worker)}` : ''}${w.progress ? `; last ${esc(w.progress.op)} ${when(w.progress.at)}` : ''}${w.queue?.admission && w.queue.admission !== 'claimed' ? `; admission ${esc(w.queue.admission)}` : ''}${w.waiting?.responsible && w.waiting.responsible !== 'none' ? `; waits on ${esc(w.waiting.responsible)}` : ''}${w.unreadable ? ` <span class="problem">(unreadable: ${esc(w.unreadable)})</span>` : ''}</li>`).join('')
+  return `<h2>Now — cycle ${v.open_cycle}</h2><div class="card"><dl>
+    <dt>Run</dt><dd>${link(c.run_url, c.run || 'not requested yet')} ${c.plan_url ? `· ${link(c.plan_url, 'its plan and schedule')}` : ''}</dd>
+    <dt>Situation</dt><dd>${esc(L.situation || c.state)} ${L.live === false ? `<span class="chip incident">last observation, ${esc(ago(L.at))}</span> <span class="small problem">${esc(L.unreadable)}</span>` : `<span class="chip working">live</span>`}</dd>
+    <dt>Worker</dt><dd>${who || (kids ? 'the children below' : (L.queue?.admission ? `queued (${esc(L.queue.admission)})` : 'none at this moment'))}</dd>
+    <dt>Action</dt><dd>${(L.active || []).length ? `node ${esc(L.active.join(', '))}; ` : ''}last report: ${prog}</dd>
+    <dt>Waiting on</dt><dd>${esc(L.waiting?.responsible || '—')}${L.waiting?.reason ? ` <span class="small muted">— ${esc(L.waiting.reason)}</span>` : ''}</dd>
+    <dt>Latest observed</dt><dd>${when(L.at)} <span class="muted small">${esc(ago(L.at))}</span></dd>
+    ${kids ? `<dt>Requested work</dt><dd><ul style="margin:0;padding-left:18px">${kids}</ul></dd>` : ''}
+  </dl></div>`
+}
+
+function cycle(c, v) {
+  const mf = c.manifest !== v.manifest.ref ? ` <span class="chip">${esc(c.manifest)}</span>` : ` <span class="chip">${esc(c.manifest)}</span>`
+  return `<div class="card cycle ${esc(c.state)}"><h3>Cycle ${c.n} <span class="chip ${c.state === 'ended' ? 'ended-ok' : c.state === 'incomplete' || c.state === 'failed' ? 'incident' : c.state === 'cancelled' ? '' : 'working'}">${esc(cycleWord[c.state] || c.state)}</span>${mf}</h3>
+  ${c.outcome ? `<pre class="words">${esc(c.outcome)}</pre>` : ''}
+  ${c.missing ? `<p class="problem small">Missing: ${esc(c.missing.what)}. Who can give it: ${esc(c.missing.who)}${c.missing.since ? ` (since ${when(c.missing.since)})` : ''}.</p>` : ''}
+  <dl>
+    <dt>Artifact</dt><dd>${arts(c.artifact)}</dd>
+    <dt>Proposed next</dt><dd>${c.proposed ? esc(c.proposed.action) + (c.proposed.at ? ` at ${when(c.proposed.at)}` : c.proposed.event ? ` on event ${esc(c.proposed.event)}` : c.proposed.free ? ' as soon as the cluster is free (空き次第)' : c.proposed.decision ? `: ${esc(c.proposed.decision)} (${esc(c.proposed.who)})` : c.proposed.reason ? `: ${esc(c.proposed.reason)}` : '') : '—'}</dd>
+    ${c.open_question ? `<dt>Open question</dt><dd>${esc(c.open_question)}</dd>` : ''}
+    <dt>Run</dt><dd>${link(c.run_url, c.run || '—')} ${c.plan_url ? `· ${link(c.plan_url, 'plan')}` : ''} <span class="muted small">${esc(c.run_state || '')}</span></dd>
+    <dt>Receipt</dt><dd><code>${esc(c.receipt)}</code> <span class="muted small">trigger ${esc(c.cause?.trigger || '—')}${c.cause?.by ? ' by ' + esc(c.cause.by) : ''}</span></dd>
+    <dt>Manifest pin</dt><dd><code>${esc(c.manifest)}</code> <span class="muted small">catalog ${esc((c.manifest_commit || '').slice(0, 12))} · sha256 ${esc((c.manifest_sha256 || '').slice(0, 12))}…</span></dd>
+    <dt>Review</dt><dd>${c.cycle_context ? (p => p ? esc(p.ordinaryCycle === 'delegated' ? `delegated — delivered without waiting (“${p.clause}”)` : p.ordinaryCycle === 'required' ? `the person reviews each cycle (“${p.clause}”)` : 'unspecified — the workflows\' own review') + (p.points && p.points.length ? `<div class="small muted">reserved for the person: ${p.points.map(x => esc(`${x.id}: ${x.needs}`)).join('; ')}</div>` : '') : 'given by WFE from the version')(c.cycle_context.policy) : '<span class="muted">no cycle context (claimed before situation_aware_workflow p1)</span>'}</dd>
+    <dt>Times</dt><dd class="small">claimed ${when(c.claimed_at)} · requested ${when(c.requested_at)} · handed over ${when(c.handover_at)} · settled ${when(c.ended_at)}</dd>
+    <dt>Placement</dt><dd class="small">${esc(c.placement?.installation || '—')} (${esc(c.placement?.role || '')})<details><summary>why</summary>${esc(c.placement?.reason || '')}</details></dd>
+    ${c.error ? `<dt>Last error</dt><dd class="problem small">${esc(c.error)}</dd>` : ''}
+  </dl>
+  <details><summary>the request as sent</summary><pre class="words small">${esc(c.request)}</pre></details></div>`
+}
+
+function render(v) {
+  document.title = `${v.title} — recurring task`
+  const ownerYou = ['question', 'incident', 'paused'].includes(v.phase)
+  const lo = v.last_outcome
+  document.getElementById('app').innerHTML = `
+  <p class="small"><a href="/overview">← all recurring tasks and current work</a></p>
+  <h1>${esc(v.title)}</h1>
+  <div class="muted small"><code>${esc(v.id)}</code>${v.label ? ` · <span class="chip question">${esc(v.label)}</span>` : ''} · for ${esc(v.person)}${v.person_given ? ` <span class="muted">(given as ${esc(v.person_given)})</span>` : ''} · created ${when(v.created.at)} by ${esc(v.created.by)} · page as of ${when(v.at)}</div>
+  <div class="card phase ${esc(v.phase)}" style="margin-top:14px"><div class="label">Where it stands</div>
+    <div style="font-size:17px"><span class="chip ${esc(v.phase)}">${esc(phaseWord[v.phase] || v.phase)}</span> ${esc(v.phase_text)}</div>
+    <dl><dt>Next</dt><dd>${nextText(v.next)}</dd>
+      <dt>Who owes the next move</dt><dd><strong>${esc(v.owner || '—')}</strong></dd>
+      <dt>Where the time goes</dt><dd>${esc(v.delay?.source)} — ${esc(v.delay?.text || '')}${v.delay?.reconsider ? ` <span class="small">(reconsidered: ${esc(typeof v.delay.reconsider === 'string' ? v.delay.reconsider : JSON.stringify(v.delay.reconsider))})</span>` : ''}${v.delay?.link ? ` ${link(v.delay.link, 'see the run')}` : ''}</dd>
+    </dl></div>
+  <div class="grid">
+    <div class="card"><div class="label">Objective</div><pre class="words">${esc(v.objective)}</pre></div>
+    <div class="card"><div class="label">Adopted manifest</div><a href="${esc(v.core_origin)}/hangout/?manifest=${encodeURIComponent(v.manifest.manifest)}&v=${v.manifest.version}"><code>${esc(v.manifest.ref)}</code></a>
+      <div class="small muted">catalog ${esc(v.manifest.commit.slice(0, 12))} · sha256 ${esc(v.manifest.sha256.slice(0, 16))}… · accepted by ${esc(v.manifest.accepted?.by)} ${when(v.manifest.accepted?.at)} · applies from cycle ${v.adopted_from}</div>
+      ${v.manifest.pending ? `<div class="small"><span class="chip warn">${esc(v.manifest.pending)}</span></div>` : ''}</div>
+    <div class="card"><div class="label">Latest outcome</div>${lo ? `<div class="small muted">cycle ${lo.n}, ${when(lo.ended_at || lo.handover_at)}</div><pre class="words">${esc(lo.outcome)}</pre><div class="small">${arts(lo.artifact)}</div>` : '<span class="muted">none yet</span>'}</div>
+  </div>
+  <div class="card" style="margin-top:14px">${v.looked ? `サイクル ${v.looked.through_cycle} まで確認済み（${esc(v.looked.occasion?.label)}, ${when(v.looked.at)}）・その後 ${v.since_looked} サイクル` : 'まだ確認されていない'}</div>
+  ${controls(v)}
+  ${live(v)}
+  ${(v.words || []).length ? `<h2>人の言葉 (${v.words.length})</h2>` + v.words.slice().reverse().map(w => `<div class="card"><pre class="words">${esc(w.words)}</pre><div class="small muted">${esc(w.by)} · ${esc(w.source || '')} · ${when(w.given)} · ${w.applied_from ? `サイクル ${w.applied_from} から反映` : '次のサイクルから'}</div></div>`).join('') : ''}
+  <h2>Cycles (${v.cycles.length})</h2>
+  ${v.cycles.length ? v.cycles.slice().reverse().map(c => cycle(c, v)).join('') : '<p class="muted">No cycle yet.</p>'}
+  <h2>Trigger deliveries</h2>
+  <div class="card"><ul class="log">${v.triggers.slice().reverse().map(t => `<li><span class="when">${when(t.at)}</span><span>cycle ${t.cycle} · ${esc(t.kind)}</span><span>${esc(t.by || '')} <code class="small">${esc(t.receipt)}</code> — ${esc(t.result || 'pending')}</span></li>`).join('') || '<li class="muted">none</li>'}</ul></div>
+  <h2>History</h2>
+  <div class="card"><ul class="log">${v.history.slice().reverse().map(h => `<li><span class="when">${when(h.at)}</span><span><strong>${esc(h.kind)}</strong>${h.n ? ` · c${h.n}` : ''}</span><span>${esc(h.text)}</span></li>`).join('')}</ul></div>
+  <p class="muted small"><a href="/api/recurring/${encodeURIComponent(v.id)}">JSON</a> · <a href="/help">API</a></p>`
+}
+
+async function load() {
+  const keep = { note: document.getElementById('note')?.value, by: document.getElementById('by')?.value }
+  const focus = document.activeElement?.id
+  try {
+    const r = await fetch(`/api/recurring/${encodeURIComponent(id)}`)
+    const v = await r.json()
+    if (!r.ok) { document.getElementById('app').innerHTML = `<p class="problem">${esc(v.error)}</p><p><a href="/overview">all recurring tasks</a></p>`; return }
+    last = v
+    render(v)
+    if (lastMsg && document.getElementById('msg')) document.getElementById('msg').innerHTML = lastMsg
+    for (const k of ['note', 'by']) if (keep[k] && document.getElementById(k)) document.getElementById(k).value = keep[k]
+    if (focus && document.getElementById(focus)) document.getElementById(focus).focus()
+  } catch (e) { document.getElementById('msg') && (document.getElementById('msg').innerHTML = `<span class="problem">could not be refreshed: ${esc(e)}</span>`) }
+}
+load(); setInterval(() => { if (!['note', 'by'].includes(document.activeElement?.id)) load() }, 10000)
+</script>
+</body>
+</html>

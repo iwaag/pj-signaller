@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Signaller schedule</title>
+<style>
+body { margin: 0; font: 15px/1.5 -apple-system, "Segoe UI", sans-serif; background: #f6f5f1; color: #1d1f23; }
+@media (prefers-color-scheme: dark) { body { background: #16181c; color: #e8e8e6; } a { color: #8ab4e0; } }
+h2 { font-size: 16px; margin-top: 26px; } main { max-width: 800px; margin: 0 auto; padding: 20px 16px; } li { margin: 6px 0; } .muted { opacity: .65; font-size: 13px; }
+</style>
+</head>
+<body>
+<main>
+<h1>Signaller schedule</h1>
+<h2>Recurring tasks</h2>
+<p>A task that outlives any one run: its cycles, their outcomes, who owes the next move. <a href="/overview"><strong>Overview</strong></a> (side by side with the work queued and running, and warden's admission) · start a new one there.</p>
+<ul id="recurring"><li class="muted">Loading…</li></ul>
+<h2>Long tasks (one run each)</h2>
+<p>Long tasks whose plans ponderer handed over. Each link shows what was intended beside what happened.</p>
+<ul id="plans"><li class="muted">Loading…</li></ul>
+<p class="muted"><a href="/help">API</a></p>
+</main>
+<script>
+fetch('/api/recurring').then(r => r.json()).then(d => {
+  const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]))
+  document.getElementById('recurring').innerHTML = d.tasks.length ? d.tasks.map(t => `<li><a href="/recurring/${esc(t.id)}">${esc(t.title)}</a> <code class="muted">${esc(t.id)}</code> — ${esc(t.phase_text)}${t.label ? ` <span class="muted">[${esc(t.label)}]</span>` : ''}</li>`).join('') : '<li class="muted">None yet: create one on the overview.</li>'
+})
+fetch('/api/plans').then(r => r.json()).then(d => {
+  const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]))
+  document.getElementById('plans').innerHTML = d.plans.length ? d.plans.slice().reverse().map(p => `<li><a href="/task/${esc(p.run_key)}">${esc(p.run_key)}</a> — ${esc(p.status)}, plan ${esc(p.revision)} <span class="muted">updated ${esc(p.updated_at)}</span></li>`).join('') : '<li class="muted">No plan has been handed over yet.</li>'
+})
+</script>
+</body>
+</html>
