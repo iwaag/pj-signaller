@@ -1,5 +1,5 @@
 """The schedule service's only way to WFE: reads over the core's HTTP API, effects through the
-`wfe` CLI with a receipt (so a repeated delivery is one record). Stdlib only."""
+`agdev core` CLI with a receipt (so a repeated delivery is one record). Stdlib only."""
 import json, os, re, subprocess, time, tempfile, urllib.error, urllib.parse, urllib.request
 
 _core_env = (os.environ.get("AGDEV_CORE_URL") or "").strip()
@@ -8,7 +8,8 @@ if not _core_env:
 CORE = _core_env.rstrip("/")
 _u = urllib.parse.urlparse(CORE)
 CORE_ORIGIN = f"{_u.scheme}://{_u.netloc}"   # the core as a browser opens it, without a path
-WFE = os.environ.get("WFE_BIN") or "wfe"
+# The installed `agdev` (agdev_core_redesign p6): AGDEV_BIN names it, else PATH; built-ins take `core` first.
+AGDEV = [os.environ.get("AGDEV_BIN") or "agdev", "core"]
 BY = "signaller"
 
 
@@ -250,12 +251,12 @@ def run_url(ws, wf, run):
 
 
 def cli(args, timeout=180):
-    """Run `wfe …` outside any attempt. Returns (rc, stdout, stderr)."""
+    """Run `agdev core …` outside any attempt. Returns (rc, stdout, stderr)."""
     env = {k: v for k, v in os.environ.items() if k not in ("WFE_ATTEMPT", "AGDEV_WORKSPACE", "AGDEV_PROJECT_WORKSPACE")}
     try:
-        p = subprocess.run([WFE, *args], capture_output=True, text=True, timeout=timeout, env=env, cwd=os.path.expanduser("~"))
+        p = subprocess.run([*AGDEV, *args], capture_output=True, text=True, timeout=timeout, env=env, cwd=os.path.expanduser("~"))
     except (subprocess.TimeoutExpired, OSError) as e:
-        raise WfeError(f"wfe {' '.join(args[:3])}: {e}", code="cli", transient=True)
+        raise WfeError(f"agdev core {' '.join(args[:3])}: {e}", code="cli", transient=True)
     return p.returncode, p.stdout, p.stderr
 
 
@@ -275,12 +276,14 @@ def start_node(ws, wf, run, node, receipt):
     return effect(["run", "start", f"{wf}/{run}", node, "--workspace", ws, "--by", BY, "--receipt", receipt])
 
 
-def dispatch(ws, wf, run, node, request_text, receipt):
+def dispatch(ws, wf, run, node, request_text, receipt, run_profile=None):
+    """run_profile (agdev_core_redesign p12): the child's own execution profile; passed only when set."""
     with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
         f.write(request_text)
         path = f.name
     try:
-        return effect(["delegate", "request", f"{wf}/{run}", node, "--request", path, "--workspace", ws, "--by", BY, "--receipt", receipt])
+        return effect(["delegate", "request", f"{wf}/{run}", node, "--request", path, "--workspace", ws, "--by", BY, "--receipt", receipt]
+                      + (["--run-profile", run_profile] if run_profile else []))
     finally:
         os.unlink(path)
 

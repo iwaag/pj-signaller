@@ -64,6 +64,9 @@ async function act(op, body) {
   if (op === 'end' && !confirm(`End ${id}? Future cycles are suppressed; history stays readable.`)) return
   if (op === 'run' && body.on && last?.run?.finish_proposed && !confirm(`ponderer proposed to finish: ${last.run.finish_proposed}\nResuming ends the task. Continue?`)) return
   if (op === 'run' && body.on && last?.run?.finish_proposed) body.confirm_finish = true
+  // ensure_notification p2: a start or end answering a decision names the opening shown (a stale page is refused)
+  const nxShown = last?.next
+  if ((op === 'start' || op === 'end') && nxShown?.kind === 'decision' && nxShown.opened?.seq != null) body.opening = nxShown.opened.seq
   const r = await fetch(`/api/recurring/${encodeURIComponent(id)}/${op}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, by: who }) })
   const d = await r.json().catch(() => ({}))
   lastMsg = document.getElementById('msg').innerHTML = r.ok ? `<span class="muted">${esc(op === 'run' ? (body.on ? 'run' : 'stop') : op)}: ${esc(d.effect || 'done')} ${when(new Date().toISOString())}</span>` : `<span class="problem">${esc(op)} refused: ${esc(d.error || r.status)}</span>`

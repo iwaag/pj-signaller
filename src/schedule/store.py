@@ -13,6 +13,7 @@ OPEN = ("scheduled", "claiming")            # not delivered yet
 CHECK_OPEN = ("waiting", "pending")         # a check that still looks again: its clock not started yet, or its time set
 CHECK_BASES = ("start", "request", "hand-over")
 NAME = re.compile(r"^[a-z][a-z0-9-]{0,47}$")
+PROFILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")   # agdev core's profile-name syntax (agdev_core_redesign p12)
 IN_FLIGHT = ("claiming", "dispatched")      # committed to delivery: a revision cannot take it back
 DISPOSITIONS = ("let-finish", "request-stop", "use-partial")
 
@@ -82,7 +83,7 @@ class Store:
           kind TEXT NOT NULL, receipt TEXT UNIQUE, planned_at TEXT, at TEXT NOT NULL, revision TEXT, finding TEXT, owner TEXT,
           next_at TEXT, detail TEXT);
         """)
-        for col in ("fence TEXT", "can_wait TEXT"):          # p2 columns on a p1 database
+        for col in ("fence TEXT", "can_wait TEXT", "run_profile TEXT"):   # p2 columns on a p1 database; run_profile: agdev_core_redesign p12
             try:
                 self.db.execute(f"ALTER TABLE actions ADD COLUMN {col}")
             except sqlite3.OperationalError:
@@ -303,7 +304,7 @@ class Store:
             raise PlanError(400, 'run is "<project>/<workflow>/<run-id>"')
         rev = doc.get("revision")
         if not isinstance(rev, str) or not re.fullmatch(r"r[0-9]+", rev):
-            raise PlanError(400, 'revision is the run\'s definition revision ("r2"): wfe run revisions <run>')
+            raise PlanError(400, 'revision is the run\'s definition revision ("r2"): agdev core run revisions <run>')
         if rev != wfe_view["revision"]:
             raise PlanError(409, f"the plan is for {rev} but the run's current revision is {wfe_view['revision']}; read the run again and hand over the plan of the revision in force", current=wfe_view["revision"])
         status = doc.get("status", "active")
@@ -336,7 +337,7 @@ class Store:
             if kind == "request":
                 gn = nodes.get(node)
                 if not gn:
-                    raise PlanError(422, f"action {aid}: node \"{node}\" is not in the run's graph at {rev}; add the delegate node with wfe run adjust first")
+                    raise PlanError(422, f"action {aid}: node \"{node}\" is not in the run's graph at {rev}; add the delegate node with agdev core run adjust first")
                 if gn.get("type") != "delegate":
                     raise PlanError(422, f"action {aid}: node \"{node}\" is {gn.get('type')}; project work is requested through a delegate node")
                 target = f"{gn.get('project') or m.group(1)}/{gn.get('workflow')}"
@@ -354,7 +355,7 @@ class Store:
                     raise PlanError(400, f"action {aid}: request is required — the text the recipient receives, written for someone who knows nothing of this run")
                 st = wfe_view["node_states"].get(node)
                 if st == "pending":
-                    warnings.append(f"action {aid}: node {node} is pending; start it and wait on signaller (wfe run start, wfe run wait --holder signaller --external …) before the turn ends, or the run is held with work left ready")
+                    warnings.append(f"action {aid}: node {node} is pending; start it and wait on signaller (agdev core run start, agdev core run wait --holder signaller --external …) before the turn ends, or the run is held with work left ready")
             trig = a.get("trigger") or {"now": True}
             if not isinstance(trig, dict) or len([k for k in ("at", "in", "event", "now") if k in trig]) != 1:
                 raise PlanError(400, f"action {aid}: trigger is one of {{at: <ISO time>}}, {{in: 90s|10m|2h}}, {{event: <name>}}, {{now: true}}")
@@ -392,11 +393,24 @@ class Store:
                         raise PlanError(400, f"action {aid}: awaits.{ev}.check: {e}")
                     awaits.append(dict(name=ev, event=f"{aid}.completed" if ev == "result" else f"report.{aid}.{ev}", producer=str(w.get("from") or recipient),
                                        base="at" if at_ else base, interval=interval, at=at_, why=w.get("why"), **{"for": w.get("for") or aid}))
+            # agdev_core_redesign p12: the execution profile of the child this request action creates, alone.
+            # Absent: the defaults (the task's, the workflow's, the host's). Only for a local request action.
+            has_rp = "run_profile" in a
+            rp = a.get("run_profile")
+            if has_rp and rp is not None:
+                if kind != "request":
+                    raise PlanError(400, f"action {aid}: run_profile belongs to a request action; a wake continues the plan's own run and cannot choose a profile")
+                if not isinstance(rp, str) or not PROFILE.match(rp.strip()):
+                    raise PlanError(400, f"action {aid}: run_profile is a profile name (agdev core coordinate view --json lists workers[].profiles); omit it to keep the defaults")
+                rp = rp.strip()
+                if nodes.get(node, {}).get("instance"):
+                    raise PlanError(422, f"action {aid}: node \"{node}\" delegates to installation {nodes[node]['instance']}; a delegation to another installation carries no run profile. Omit run_profile.")
             cw = a.get("can_wait")
             if cw is not None and not (isinstance(cw, dict) and str(cw.get("why", "")).strip() and str(cw.get("resume", "")).strip()):
                 raise PlanError(400, f"action {aid}: can_wait is {{why: <why this piece may wait for shorter work>, resume: <the condition under which it should start>}}")
             clean.append(dict(id=aid, kind=kind, node=node, recipient=recipient, trigger=trig, due_at=due, after=after,
-                              request=a.get("request"), expects=a.get("expects"), next=a.get("next"), awaits=awaits, can_wait=cw))
+                              request=a.get("request"), expects=a.get("expects"), next=a.get("next"), awaits=awaits, can_wait=cw,
+                              has_run_profile=has_rp, run_profile=rp))
         inflight_doc = doc.get("in_flight", {}) or {}
         for k, v in inflight_doc.items():
             if not isinstance(v, dict) or v.get("disposition") not in DISPOSITIONS or v.get("awaits", "close") not in ("retain", "close"):
@@ -445,17 +459,23 @@ class Store:
                                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                                     (run_key, a["id"], a["kind"], a["node"], a["recipient"], rev, rev, "scheduled", json.dumps(a["trigger"]), a["due_at"],
                                      json.dumps(a["after"]), a["request"], a["expects"], a["next"], at, at))
-                    self.set_action(run_key, a["id"], can_wait=a["can_wait"])
+                    self.set_action(run_key, a["id"], can_wait=a["can_wait"], run_profile=a["run_profile"])
                     effects["scheduled"].append(a["id"])
                     ce = self._apply_awaits(run_key, a, rev, at, submitted, "scheduled")
                 elif old["state"] == "scheduled":
                     self.set_action(run_key, a["id"], kind=a["kind"], node=a["node"], recipient=a["recipient"], revision=rev, trigger=a["trigger"],
-                                    due_at=a["due_at"], after=a["after"], request=a["request"], expects=a["expects"], next=a["next"], note=None, can_wait=a["can_wait"])
+                                    due_at=a["due_at"], after=a["after"], request=a["request"], expects=a["expects"], next=a["next"], note=None, can_wait=a["can_wait"],
+                                    run_profile=a["run_profile"])   # while scheduled: set, changed, or omitted to follow the defaults
                     effects["updated"].append(a["id"])
                     ce = self._apply_awaits(run_key, a, rev, at, submitted, "scheduled")
                 elif old["state"] == "superseded":
                     raise PlanError(409, f"action {a['id']} was superseded by {old['superseded']['by']}; a new attempt at it is a new action id")
                 else:  # in flight or delivered: the current plan still stands behind it
+                    # agdev_core_redesign p12: the choice froze at claim; omission keeps it, another value is refused.
+                    if a["has_run_profile"] and (a["run_profile"] or None) != (old.get("run_profile") or None):
+                        raise PlanError(409, f"action {a['id']} is {old['state']} with run_profile {old.get('run_profile') or '(none: the defaults)'}; "
+                                             "its choice froze when it was claimed. Omit run_profile for it, or give replacement work a new action id with its own choice.",
+                                        current=old.get("run_profile"))
                     self.set_action(run_key, a["id"], revision=rev, expects=a["expects"] or old["expects"], next=a["next"] or old["next"])
                     d = inflight_doc.get(a["id"])
                     if d and old["state"] in IN_FLIGHT:

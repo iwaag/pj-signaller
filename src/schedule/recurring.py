@@ -88,7 +88,7 @@ def describe_profiles(p):
 
 
 def profile_args(tid, p):
-    """The `wfe request` options of a cycle's frozen profiles: the task's assignment (docs/assignments.md in the core)."""
+    """The `agdev core request` options of a cycle's frozen profiles: the task's assignment (docs/assignments.md in the core)."""
     if not p:
         return []
     args = ["--task", tid]
@@ -126,7 +126,7 @@ def resolve_manifest(ref):
     """`<id>@v<N>` (or `<id>`: its latest accepted version) → the pin WFE returns: version, sha256, catalog commit."""
     m = re.fullmatch(r"([a-z0-9][a-z0-9-]*)(?:@v([0-9]+))?", str(ref or "").strip())
     if not m:
-        raise PlanError(400, 'manifest is "<id>@v<N>" (or "<id>" for its latest accepted version): wfe manifest list')
+        raise PlanError(400, 'manifest is "<id>@v<N>" (or "<id>" for its latest accepted version): agdev core manifest list')
     mid, ver = m.group(1), m.group(2)
     try:
         if not ver:
@@ -453,10 +453,11 @@ class Recurring:
             self.log(tid, "profiles", f"execution profiles from cycle {self._next_n(tid)}: {describe_profiles(profiles)}", by, detail={"profiles": profiles})
         return self.task(tid)
 
-    def start(self, tid, by, note=None):
+    def start(self, tid, by, note=None, opening=None):
         """An explicit start: the first cycle of an idle task, or the next cycle of a task that waits for a decision."""
         with self.S.tx():
             t = self._need(tid)
+            self._check_opening(tid, t, opening)
             if t["state"] == "ended":
                 raise PlanError(409, f"{tid} has ended; its history stays readable and nothing more starts")
             decided = (t.get("next") or {}).get("kind") == "decision"
@@ -482,8 +483,36 @@ class Recurring:
         n = nx.get("cycle")
         for h in reversed(self.history(tid)):
             if (h["kind"] == "cycle-cancelled" and h.get("n") == n) or (h["kind"] == "next" and n is not None and h.get("n") == n - 1):
-                return {**nx, "opened": {"seq": h["seq"], "at": h["at"], "kind": h["kind"]}}
+                # ensure_notification p2: why the person decides, and the evidence, carried with the decision
+                if h["kind"] == "cycle-cancelled":
+                    why = {"basis": "person-only", "reason": f"cycle {n}'s run was cancelled without a hand-over: whether the long task goes on (start cycle {n} or end the task) is the person's; no agent was given that authority",
+                           "evidence": [f"{tid} history seq {h['seq']} (cycle-cancelled)"]}
+                else:
+                    why = {"basis": "reserved", "reason": f"cycle {n - 1}'s hand-over proposed to await the person's decision: {nx.get('text') or ''}".strip(),
+                           "evidence": [f"{tid} history seq {h['seq']} (next after cycle {n - 1})"]}
+                t = self.task(tid) or {}
+                if t.get("manifest"):
+                    m = t["manifest"]
+                    why["evidence"].append(f"manifest {m.get('manifest') or m.get('id') or ''}@v{m.get('version', '?')}" if isinstance(m, dict) else f"manifest {m}")
+                return {**nx, "opened": {"seq": h["seq"], "at": h["at"], "kind": h["kind"]}, "assignment": why}
         return nx
+
+    def _check_opening(self, tid, t, opening):
+        """ensure_notification p2: an answer to a decision names the opening it was shown (`opening`: the history seq);
+        checked inside the transaction, so a stale tab cannot start or end a later cycle. None: not named (the CLI, an
+        agent's own operation), unchecked as before."""
+        if opening is None:
+            return
+        try:
+            opening = int(opening)
+        except (TypeError, ValueError):
+            raise PlanError(400, "opening is the history seq of the decision shown")
+        nx = self.next_view(tid, t.get("next"))
+        cur = (nx or {}).get("opened", {}).get("seq") if (nx or {}).get("kind") == "decision" else None
+        if cur != opening:
+            raise PlanError(409, f"the decision shown (opened at seq {opening}) is no longer {tid}'s: "
+                            + (f"it now waits on the decision opened at seq {cur}" if cur is not None else f"its next step is now {(nx or {}).get('kind')}")
+                            + "; reload the page", code="stale-decision", opening=cur)
 
     def pause(self, tid, by, reason=None):
         with self.S.tx():
@@ -593,11 +622,12 @@ class Recurring:
                 self.log(tid, "run", f"{by} set the run flag {'on' if on else 'off'}: {effect}", by, detail={"on": bool(on), "from": s})
         return {"changed": changed, "effect": effect, "run": self.run_info(self.task(tid), oc), "state": self.task(tid)["state"]}
 
-    def end(self, tid, by, reason=None):
+    def end(self, tid, by, reason=None, opening=None):
         with self.S.tx():
             t = self._need(tid)
             if t["state"] == "ended":
                 return t
+            self._check_opening(tid, t, opening)
             oc = self.open_cycle(tid)
             self.set_task(tid, state="ended", owner=None, next={"kind": "ended", "text": f"ended by {by}" + (f": {reason}" if reason else "")},
                           ended={"by": by, "at": now_iso(), "reason": reason, "in_flight": oc["n"] if oc else None})
@@ -970,7 +1000,7 @@ class Recurring:
                  f"The accepted manifest `{pin['ref']}` (catalog {pin['commit'][:12]}, sha256 {pin['sha256'][:12]}…) is given to this run as manifest.md: "
                  "it says what this cycle may decide on the spot and what is reserved for the person. Do one cycle's worth of work under it.", "",
                  f"Review of this cycle under {pin['ref']}: {policy_words(pin.get('review_policy'))}. WFE gives this run and every delegation from it the cycle context "
-                 "(task, cycle, manifest, policy) and applies it to routine reviews; a point the manifest reserves for the person is recorded with wfe run reserve.", ""]
+                 "(task, cycle, manifest, policy) and applies it to routine reviews; a point the manifest reserves for the person is recorded with agdev core run reserve.", ""]
         if prev:
             ho = prev.get("handover") or {}
             lines += [f"Previous cycle: {prev['n']}, run {prev.get('run') or '—'} ({prev['state']}).",

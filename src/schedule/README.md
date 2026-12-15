@@ -51,7 +51,7 @@ installation or node: the services `todo` and `schedule` run on each installatio
 }
 ```
 
-- `revision` is the run's definition revision in force (`wfe run revisions <run>`). A plan for any
+- `revision` is the run's definition revision in force (`agdev core run revisions <run>`). A plan for any
   other revision is refused (409): WFE's own revision check has already ordered concurrent edits.
 - `status`: `active`; `ending` (nothing new is released, in-flight work is awaited); `done` or
   `cancelled` (lists no actions; pending ones are superseded; finished work stays).
@@ -67,6 +67,13 @@ installation or node: the services `todo` and `schedule` run on each installatio
 - `can_wait` (optional, `{why, resume}`): ponderer's word that this piece of long work may wait for
   shorter work, why, and the condition under which it should start. It is carried at the head of the
   child's request, where warden reads it in the coordination view (*Delivery*).
+- `run_profile` (optional, a request action only; agdev_core_redesign p12): the execution profile of the child
+  this action creates, alone — `agdev core delegate request … --run-profile <name>`. Absent or `null`: the
+  child follows its defaults (the task's assignment, the workflow's, the host's). Refused on a `wake` (it
+  continues the plan's own run) and on a delegate node to another installation. While the action is
+  `scheduled` a revision may set, change or drop it; once claimed it is frozen: a later revision that omits it
+  keeps it, and a different value is refused (409) — replacement work with another choice is a new action
+  id. The action view shows it.
 - Events this service records: `<action>.dispatched`, `.child-created`, `.completed`, `.failed`,
   `.cancelled`, `.judged`, `.delivered` (wake), `report.<action>.<name>`, `plan.<revision>`, and any
   name posted to `/api/events`.
@@ -79,7 +86,7 @@ installation or node: the services `todo` and `schedule` run on each installatio
   never gets a run.
 - An action already committed to delivery (`claiming`, `dispatched`) is in flight: it is not taken
   back. The revision states what becomes of it under `in_flight`: `let-finish` (default),
-  `request-stop` (this service cancels the child through `wfe delegate cancel`; shown as requested
+  `request-stop` (this service cancels the child through `agdev core delegate cancel`; shown as requested
   until the worker's state confirms it) or `use-partial`. Its result, whenever it arrives, stays
   attached to the revision that authorized it.
 
@@ -117,8 +124,8 @@ receipt `check:<run>:<action>:<event>:<n>`, and arranges at most this:
 | The child is held `interrupted`/`unknown` | the hold, its cause and the recoveries recorded on the run (incident, recovering run) are shown; owner: recovery — Observer's existing assignment to warden's recovery workflow. Nothing is assigned from here |
 | The child is queued or deferred | owner: warden, with the deferral's reconsideration; next look after it |
 | The child waits on a question, a person or something external it named | owner: that party |
-| The child is working | owner: the worker; next look after the interval (doubling from the third look, at most hourly). From the second look the producer is asked once through its delegation (`wfe delegate instruct`, read at its next step) |
-| The child finished and the milestone is absent | ponderer is told once (receipt `…:<n>:missing`): whether the result covers it, the result is returned for the missing item (`wfe delegate revise`) or replacement work is planned is its decision |
+| The child is working | owner: the worker; next look after the interval (doubling from the third look, at most hourly). From the second look the producer is asked once through its delegation (`agdev core delegate instruct`, read at its next step) |
+| The child finished and the milestone is absent | ponderer is told once (receipt `…:<n>:missing`): whether the result covers it, the result is returned for the missing item (`agdev core delegate revise`) or replacement work is planned is its decision |
 | The evidence cannot be read | what could not be read and the retry (60 s); after three in a row ponderer is told once |
 
 A check releases nothing. A successor that waits for `report.<action>.<event>` is released only when
@@ -156,7 +163,7 @@ an action claiming, a scheduled action of the plan in force that waits on an eve
 behind a fence or comes due within a tick, a stop a revision asked for and not yet delivered, a check due
 within a tick, a revision not yet passed, or a pass that failed. Otherwise it is passed every
 `SCHEDULE_IDLE_READ` (30 s). That bounds how late a fact nobody waits on is seen: a child's result nothing
-depends on, a hold or cancellation, the board's `wfe` facts. Nothing is released on an old reading, because
+depends on, a hold or cancellation, the board's `agdev core` facts. Nothing is released on an old reading, because
 the claim above reads the run in the same pass. A recurring task's running cycle has its run observed every
 `SCHEDULE_IDLE_READ` too (its end is seen within that); a cycle just requested, or incomplete, every pass.
 
@@ -166,11 +173,14 @@ shows a queued job's request by its first characters; the full text is repeated 
 paragraph at the end. A short request never passes through here: it keeps its ordinary entry and reaches
 warden also while ponderer's turn is open.
 
-- `request`: `wfe run start <run> <node> --by signaller` (the node waits on signaller until then)
-  and `wfe delegate request <run> <node> --by signaller --receipt <receipt>`: an ordinary delegation
-  of the plan's run. The child is queued like any job; warden admits it. The child's questions and
+- `request`: `agdev core run start <run> <node> --by signaller` (the node waits on signaller until then)
+  and `agdev core delegate request <run> <node> --by signaller --receipt <receipt> [--run-profile <name>]`
+  (the action's `run_profile`, only when set): an ordinary delegation of the plan's run. Fresh or
+  reconciled, the delegation found is checked to record the same `runProfile` before the action counts as
+  delivered; a mismatch fails the delivery (action and delegation named, ponderer told) and is never repaired
+  by dispatching again. The child is queued like any job; warden admits it. The child's questions and
   result reach ponderer by the ordinary relay.
-- `wake`: `wfe run instruct <run> --by signaller --receipt <receipt>`.
+- `wake`: `agdev core run instruct <run> --by signaller --receipt <receipt>`.
 - A retry (a restart, a refusal while an attempt is open) first looks for the delegation the
   receipt already made; the same receipt never makes a second child.
 - A delivery WFE refuses for good marks the action `failed` and tells ponderer by an instruction.
@@ -213,7 +223,7 @@ in `signals`.
   kept and applied only after `resume`; a proposal to finish made while paused ends the task at `resume`.
 - `profiles` `{profiles: {support?, projects?: {<project>: <profile>}} | null, by}` (ultracheap_task p1): the task's execution
   profiles, also accepted at creation (`profiles`). Each claim freezes them with the cycle (`rtask_cycles.profiles`) and passes them
-  with the request as the task's assignment (`wfe request … --task <id> --profile <support> --profile-for <project>=<profile>`;
+  with the request as the task's assignment (`agdev core request … --task <id> --profile <support> --profile-for <project>=<profile>`;
   the core's docs/assignments.md): ponderer's run uses `support`, and every run it delegates carries the assignment on, so the
   game project's runs use theirs. A retry under the same receipt sends the same arguments. Project, workflow and installation
   defaults are not touched; null clears them (the workflows' own again) from the next cycle.
@@ -255,7 +265,7 @@ in `signals`.
 
 **The claim** is one transaction, serialized with every operation above: the task is `active`, no cycle is open,
 the cycle number is the next one. It writes the cycle with its pin, request body and receipt together and
-settles every pending delivery of that cycle's trigger. Then `wfe request long-task --workspace ponderer
+settles every pending delivery of that cycle's trigger. Then `agdev core request long-task --workspace ponderer
 --requester signaller --on-behalf-of <person> --manifest <pin> --receipt rtask:<task>:c<n> [--predecessor <previous run>]`
 with the stored body. A lost answer or a restart sends the same body under the same receipt, which finds the
 run already made. Independent tasks proceed concurrently; warden admits each run as usual.
@@ -318,7 +328,7 @@ last observation and its age are shown.
 At the claim the cycle freezes `cycle_context` `{task, n, claim: rtask:<task>:c<n>, policy}`, where `policy` is the
 pinned version's review policy as WFE returns it (`reviewPolicy` of `GET api/manifests/<id>/versions/<n>?format=json`:
 `delegated` | `required` with the manifest's clause and reserved points, or `unspecified`). Every request of the
-cycle, retries included, sends it as `wfe request … --manifest <id>@v<N> --cycle '<json>'`; WFE checks it against the
+cycle, retries included, sends it as `agdev core request … --manifest <id>@v<N> --cycle '<json>'`; WFE checks it against the
 version and gives it to the cycle's run and every delegation from it (core docs/cycles.md). A pin adopted before the
 policy was bound is read afresh at the claim (same version, policy updated). The request text and the claim's log
 line say which review applies; the task page shows it per cycle (*Review*). A cycle claimed before this change has

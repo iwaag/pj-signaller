@@ -9,7 +9,7 @@ Signaller is the hub of signals of an agdev installation. This repository publis
   aghangout's top page reads them from here as お知らせ.
 
 Use it as a project of an agdev installation: `project.yaml` declares the service `schedule` (port 8799, health
-`/health`), and the installation finds it through `api/services?project=signaller`. It needs the `wfe` command and
+`/health`), and the installation finds it through `api/services?project=signaller`. It needs the `agdev core` command and
 `AGDEV_CORE_URL` (the core's address) in its environment, and keeps its data in `$AGDEV_SERVICE_DATA`
 (`schedule.db`). Python 3 standard library only. Full reference: [`src/schedule/README.md`](src/schedule/README.md).
 

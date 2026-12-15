@@ -102,16 +102,23 @@ def deliver_request(run_key, a, snap):
     ws, wf, run = split(run_key)
     receipt = a["receipt"]
     S.signal(receipt, run_key, "dispatch", action=a["id"], revision=a["revision"], body=a["request"],
-             detail={"recipient": a["recipient"], "node": a["node"], "intended": a["trigger"]})
+             detail={"recipient": a["recipient"], "node": a["node"], "intended": a["trigger"], **({"run_profile": a["run_profile"]} if a.get("run_profile") else {})})
     try:
         d = find_delegation(wfe.delegations(ws, wf, run), a)   # an already-issued receipt is reconciled, never repeated
         if not d:
             if snap["node_states"].get(a["node"]) != "running":
                 wfe.start_node(ws, wf, run, a["node"], receipt + ":start")
-            wfe.dispatch(ws, wf, run, a["node"], request_text(run_key, a, a["revision"]), receipt)
+            wfe.dispatch(ws, wf, run, a["node"], request_text(run_key, a, a["revision"]), receipt, run_profile=a.get("run_profile"))
             d = find_delegation(wfe.delegations(ws, wf, run), a)
         if not d:
             raise wfe.WfeError("the dispatch was accepted but no delegation of the node is recorded yet", transient=True)
+        # agdev_core_redesign p12: fresh or reconciled, the recorded delegation carries the action's choice before it
+        # counts as delivered. A mismatch is a delivery failure; it is never repaired by dispatching again.
+        if (d.get("runProfile") or None) != (a.get("run_profile") or None):
+            raise wfe.WfeError(f"action {a['id']}: delegation {d.get('uid') or d.get('id')} records run profile "
+                               f"{d.get('runProfile') or '(none)'}, but the action asks for {a.get('run_profile') or '(none)'}; "
+                               "the delegation was not counted as this action's delivery and nothing was dispatched again "
+                               "(an older WFE may have ignored --run-profile)", transient=False)
     except wfe.WfeError as e:
         S.signal_done(receipt, "pending" if e.transient else "failed", error=str(e))
         if e.transient:
@@ -298,7 +305,7 @@ def examine(run_key, a, c):
     cname = ch.get("run") or (f"{child['workspace']}:{child['workflow']}/{child['run']}" if child else "the child")
     partial = f" Not readable: {'; '.join(ev['unreadable'])}." if ev["unreadable"] else ""
     if hold and hold.get("handoff"):
-        # failure_farming p2: the hold was handed to a person (`wfe run handoff`): theirs, with what to do.
+        # failure_farming p2: the hold was handed to a person (`agdev core run handoff`): theirs, with what to do.
         ho = hold["handoff"]
         return {"case": "known-question", "owner": str(ho.get("to") or "a person"), "next_in": min(again * 2, 3600),
                 "finding": f"{cname} needs a person: {ho.get('to')} — {short(ho.get('needs'), 200)}" + (f" (then: {short(ho.get('then'), 160)})" if ho.get("then") else "")
@@ -385,7 +392,7 @@ def follow_up(run_key, a, c, res, receipt):
         text = (f"Signal check {c['n']} for the {what} of action `{a['id']}` (expected from {c['producer']}, needed for `{c['for_action']}`): {res['finding']}\n\n"
                 f"This is about the milestone only; the child's ordinary final result reaches you through its delegation as always. Nothing that waits for `{c['event']}` has been released, and this check releases nothing. "
                 "Yours to decide: whether the final result already answers it (then drop the expectation in the next plan: `\"awaits\": []`), whether the producer should add the missing item "
-                f"(`wfe delegate revise` returns the result to the same child), or whether replacement work is planned. View: {view_url(run_key)}")
+                f"(`agdev core delegate revise` returns the result to the same child), or whether replacement work is planned. View: {view_url(run_key)}")
         queue_wake(run_key, receipt + ":missing", a["id"], "check-escalation", text, detail={"name": c["name"], "case": "missing", "text": res["finding"]})
         did = {"told": "ponderer", "receipt": receipt + ":missing", "at": now_iso()}
         S.set_check(run_key, a["id"], c["name"], escalated=did)
@@ -614,7 +621,7 @@ def report(plan, action, name, text, sender=None, update=False):
     body = (f"Signal report `{name}` from {who}, for action `{action}` of your plan (authorized by {a['revision']}), arrived {now_iso()} "
             f"while its final result is still outstanding.{stale}\n\n{text}\n\n"
             "This is a report, not the child's result: the delegation still waits and nothing was judged. Decide from it whether the plan stands. "
-            "A change of course is a revision of this run (wfe run adjust, with the reason and this report as evidence) handed to signaller again; "
+            "A change of course is a revision of this run (agdev core run adjust, with the reason and this report as evidence) handed to signaller again; "
             "if the person's preference decides it, ask them. "
             f"View: {view_url(plan)}")
     queue_wake(plan, receipt, action, "report", body, detail={"name": name, "from": who, "text": text, "milestone": milestone, "authorized": a["revision"]})
@@ -726,7 +733,7 @@ def build_task(run_key):
         d = dmap.get(a.get("delegation") or "")
         child = (d or {}).get("child") or a.get("child")
         row = {k: a.get(k) for k in ("id", "kind", "node", "recipient", "state", "first_revision", "revision", "trigger", "after", "expects", "next", "note", "error",
-                                    "eligible_at", "claimed_at", "delivered_at", "receipt", "superseded", "in_flight", "delegation", "fence", "can_wait")}
+                                    "eligible_at", "claimed_at", "delivered_at", "receipt", "superseded", "in_flight", "delegation", "fence", "can_wait", "run_profile")}
         row["checks"] = []
         for c in S.checks(run_key, a["id"]):
             sig = milestone_signals(run_key, a["id"], c["name"])
@@ -997,7 +1004,7 @@ Recurring tasks (big_long_task p5; src/schedule/README.md *Recurring tasks*):
 GET  /recurring/<id>, /api/recurring/<id>      a recurring task: objective, adopted manifest, cycles, live work, who owes the next move
 GET  /overview, /api/overview                  recurring tasks side by side with ordinary queued/running work and warden's admission
 POST /api/notices {id, title, link?, from, by, to?}   post or update a notice for the person (the installation's one; `to` is kept as given_to only) (safe to repeat: changed false when nothing differs; a withdrawn one posted again is active again)
-POST /api/notices/<id>/withdraw {by, reason?}   withdraw a notice (safe to repeat; unknown id 404)
+POST /api/notices/<id>/withdraw {by, reason?, ifRevision?}   withdraw a notice (safe to repeat; the id may be percent-encoded; unknown id 404 notice-absent; a malformed id 400 notice-id; ifRevision: refused 409 notice-changed when it was posted again since)
 GET  /api/notices[?all=1]                      every active notice, newest first (all=1 adds withdrawn ones); a `to` parameter is ignored: a notice is for the person
 GET  /api/recurring                            all recurring tasks
 POST /api/recurring {id, title, objective, manifest: <id>@v<N>, person, label?, by}   create (idle)
@@ -1106,8 +1113,9 @@ class H(BaseHTTPRequestHandler):
                 b = body_json()
                 return self._send(200, N.post(b, by(b)))
             if len(parts) == 4 and parts[:2] == ["api", "notices"] and parts[3] == "withdraw":
+                # the ID segment is decoded once (a poster may encode `:` as %3A, or send it raw: both are the same notice)
                 b = body_json()
-                return self._send(200, N.withdraw(parts[2], by(b), b.get("reason")))
+                return self._send(200, N.withdraw(unquote(parts[2]), by(b), b.get("reason"), b.get("ifRevision")))
             if len(parts) >= 4 and parts[:2] == ["api", "recurring"]:
                 b, tid = body_json(), parts[2]
                 if len(parts) == 6 and parts[3] == "cycles" and parts[5] == "handover":
@@ -1140,13 +1148,13 @@ class H(BaseHTTPRequestHandler):
                     R.set_profiles(tid, b, by(b))
                     return self._send(200, R.view(tid, S.actions))
                 if op == "start":
-                    R.start(tid, by(b), b.get("note"))
+                    R.start(tid, by(b), b.get("note"), b.get("opening"))
                 elif op == "pause":
                     R.pause(tid, by(b), b.get("reason"))
                 elif op == "resume":
                     R.resume(tid, by(b))
                 elif op == "end":
-                    R.end(tid, by(b), b.get("reason"))
+                    R.end(tid, by(b), b.get("reason"), b.get("opening"))
                 elif op == "trigger":
                     return self._send(200, R.deliver_trigger(tid, b.get("cycle"), by(b), b.get("receipt"), b.get("event")))
                 else:
