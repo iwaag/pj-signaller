@@ -276,16 +276,60 @@ def start_node(ws, wf, run, node, receipt):
     return effect(["run", "start", f"{wf}/{run}", node, "--workspace", ws, "--by", BY, "--receipt", receipt])
 
 
-def dispatch(ws, wf, run, node, request_text, receipt, run_profile=None):
-    """run_profile (agdev_core_redesign p12): the child's own execution profile; passed only when set."""
+def dispatch(ws, wf, run, node, request_text, receipt, run_profile=None, worker=None):
+    """run_profile (agdev_core_redesign p12): the child's own execution profile; passed only when set.
+    worker (ch-0012 p2): the worker the child must run on, `--node <worker>`; passed only when named.
+    The graph node stays positional."""
     with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
         f.write(request_text)
         path = f.name
     try:
         return effect(["delegate", "request", f"{wf}/{run}", node, "--request", path, "--workspace", ws, "--by", BY, "--receipt", receipt]
-                      + (["--run-profile", run_profile] if run_profile else []))
+                      + (["--run-profile", run_profile] if run_profile else []) + (["--node", worker] if worker else []))
     finally:
         os.unlink(path)
+
+
+# ---- workers and the dispatch that a receipt made (ch-0012 p2) ---------------------------------------------
+def workers():
+    """This installation's workers, {id: {state, accepting, local, label}}, from `GET /api/workers`. Raises WfeError."""
+    doc = api("workers", timeout=15)
+    out = {}
+    for w in doc.get("workers") or []:
+        if isinstance(w, dict) and w.get("id"):
+            out[w["id"]] = {k: w.get(k) for k in ("state", "accepting", "local", "label", "default")}
+    if not out:
+        raise WfeError("GET /api/workers listed no worker", code="workers-empty", transient=True)
+    return out
+
+
+_support = {"worker": None}
+
+
+def supports_worker():
+    """Whether the installed `agdev core delegate request` takes `--node <worker>` (P1). Checked before a constrained
+    delegate node is started; a positive answer is kept for the process. Raises WfeError when the CLI cannot be asked."""
+    if _support["worker"]:
+        return True
+    rc, out, err = cli(["delegate", "help", "request"], timeout=30)
+    text = (out or "") + (err or "")
+    if rc != 0 and not text.strip():
+        raise WfeError("agdev core delegate help request failed", code="cli", transient=True)
+    ok = "--node <worker>" in text
+    if ok:
+        _support["worker"] = True
+    return ok
+
+
+def dispatch_of(ws, wf, run, receipt):
+    """The parent's own record of the dispatch a receipt made: [{delegation, uid, seq, at, by, node, worker, runProfile}]
+    from its history (`delegation.dispatch` with that receipt). Normally one entry; none when nothing was accepted.
+    Raises WfeError when the record cannot be read."""
+    rec = run_view(ws, wf, run).get("record") or {}
+    if not rec:
+        raise WfeError(f"run {ws}/{wf}/{run} cannot be read", code="run-unreadable", transient=True)
+    return [{k: h.get(k) for k in ("delegation", "uid", "seq", "at", "by", "node", "worker", "runProfile")}
+            for h in rec.get("history") or [] if h.get("op") == "delegation.dispatch" and h.get("receipt") == receipt]
 
 
 def instruct(ws, wf, run, text, receipt):

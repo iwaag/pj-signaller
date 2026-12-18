@@ -14,6 +14,7 @@ CHECK_OPEN = ("waiting", "pending")         # a check that still looks again: it
 CHECK_BASES = ("start", "request", "hand-over")
 NAME = re.compile(r"^[a-z][a-z0-9-]{0,47}$")
 PROFILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")   # agdev core's profile-name syntax (agdev_core_redesign p12)
+WORKER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")    # a worker id of this installation (ch-0012 p2)
 IN_FLIGHT = ("claiming", "dispatched")      # committed to delivery: a revision cannot take it back
 DISPOSITIONS = ("let-finish", "request-stop", "use-partial")
 
@@ -83,7 +84,9 @@ class Store:
           kind TEXT NOT NULL, receipt TEXT UNIQUE, planned_at TEXT, at TEXT NOT NULL, revision TEXT, finding TEXT, owner TEXT,
           next_at TEXT, detail TEXT);
         """)
-        for col in ("fence TEXT", "can_wait TEXT", "run_profile TEXT"):   # p2 columns on a p1 database; run_profile: agdev_core_redesign p12
+        # p2 columns on a p1 database; run_profile: agdev_core_redesign p12; worker, worker_origin: ch-0012 p2
+        # (existing rows start unconstrained: NULL)
+        for col in ("fence TEXT", "can_wait TEXT", "run_profile TEXT", "worker TEXT", "worker_origin TEXT"):
             try:
                 self.db.execute(f"ALTER TABLE actions ADD COLUMN {col}")
             except sqlite3.OperationalError:
@@ -290,8 +293,20 @@ class Store:
         return eff
 
     # ---- a plan revision handed over by ponderer ---------------------------------------------------
-    def submit(self, doc, wfe_view, submitted=None):
+    def basis(self, run_key):
+        """A fingerprint of what a hand-over is decided against (ch-0012 p2): the held plan revision and each action's
+        identity, state and worker. A preview returns it; a submission that names it is refused when it changed."""
+        p = self.one("SELECT revision, status FROM plans WHERE run_key=?", (run_key,)) or {}
+        acts = self.rows("SELECT id, state, kind, node, recipient, worker, revision FROM actions WHERE run_key=? ORDER BY id", (run_key,))
+        return hashlib.sha256(json.dumps([p.get("revision"), p.get("status"), acts], sort_keys=True).encode()).hexdigest()[:16]
+
+    def submit(self, doc, wfe_view, submitted=None, workers=None, dry=False, expect=None):
         """Apply the actionable portion of plan revision `doc.revision`.
+
+        ch-0012 p2: `workers()` returns this installation's workers ({id: {state, accepting, ...}}) or raises
+        PlanError when they cannot be read; it is asked only for a new or changed `worker`. `dry`: everything is
+        checked and computed in the same transaction and rolled back (the preview); nothing is recorded.
+        `expect`: the basis a preview returned; a submission is refused when the held plan changed since.
 
         wfe_view: {uid, revision, nodes, cancelled, state} read from WFE just now. The revision must be
         the run's current one (WFE's revision check already ordered concurrent edits; a plan for another
@@ -405,20 +420,85 @@ class Store:
                 rp = rp.strip()
                 if nodes.get(node, {}).get("instance"):
                     raise PlanError(422, f"action {aid}: node \"{node}\" delegates to installation {nodes[node]['instance']}; a delegation to another installation carries no run profile. Omit run_profile.")
+            # ch-0012 p2: the worker the child must run on, alone (a hard requirement; not the graph node, not the profile).
+            has_w = "worker" in a
+            w = a.get("worker")
+            if has_w and kind != "request":
+                raise PlanError(400, f"action {aid}: worker belongs to a request action; a wake continues the plan's own run and cannot require a worker", code="worker-wake")
+            if has_w and w is not None:
+                if not isinstance(w, str) or not WORKER.match(w.strip()):
+                    raise PlanError(400, f"action {aid}: worker is a worker id of this installation (GET /api/workers of the core, or agdev core coordinate view); "
+                                         "null clears a choice while the action is scheduled; omit it to keep what is saved", code="worker-malformed")
+                w = w.strip()
+                if nodes.get(node, {}).get("instance"):
+                    raise PlanError(422, f"action {aid}: node \"{node}\" delegates to installation {nodes[node]['instance']}; a worker of this installation cannot be "
+                                         "required there and the peer contract cannot carry it. Omit worker (the peer places its run).", code="placement-peer")
             cw = a.get("can_wait")
             if cw is not None and not (isinstance(cw, dict) and str(cw.get("why", "")).strip() and str(cw.get("resume", "")).strip()):
                 raise PlanError(400, f"action {aid}: can_wait is {{why: <why this piece may wait for shorter work>, resume: <the condition under which it should start>}}")
             clean.append(dict(id=aid, kind=kind, node=node, recipient=recipient, trigger=trig, due_at=due, after=after,
                               request=a.get("request"), expects=a.get("expects"), next=a.get("next"), awaits=awaits, can_wait=cw,
-                              has_run_profile=has_rp, run_profile=rp))
+                              has_run_profile=has_rp, run_profile=rp, has_worker=has_w, worker=w))
         inflight_doc = doc.get("in_flight", {}) or {}
         for k, v in inflight_doc.items():
             if not isinstance(v, dict) or v.get("disposition") not in DISPOSITIONS or v.get("awaits", "close") not in ("retain", "close"):
                 raise PlanError(400, f"in_flight.{k}: {{disposition: {' | '.join(DISPOSITIONS)}, reason, awaits?: retain | close}}")
         at = now_iso(submitted)
         text = json.dumps(doc, ensure_ascii=False, sort_keys=True)
-        effects = {"scheduled": [], "kept": [], "updated": [], "superseded": [], "in_flight": [], "checks": [], "warnings": warnings}
+        effects = {"scheduled": [], "kept": [], "updated": [], "superseded": [], "in_flight": [], "checks": [], "warnings": warnings, "workers": []}
+        known = {}
+
+        def resolve(aid, w):
+            """A new or changed worker: unknown is refused; known but unavailable is kept with a warning."""
+            if "v" not in known:
+                if workers is None:
+                    raise PlanError(503, f"action {aid}: the installation's workers cannot be read here, so worker {w} cannot be checked; nothing was changed. Hand the plan over again.", code="worker-unverified")
+                known["v"] = workers()
+            ws = known["v"]
+            if w not in ws:
+                raise PlanError(422, f"action {aid}: worker {w} is not a worker of this installation (it has {', '.join(sorted(ws)) or 'none'}); nothing was changed", code="worker-unknown", workers=sorted(ws))
+            st = ws[w]
+            if st.get("state") != "available" or st.get("accepting") is False:
+                why = st.get("state") if st.get("state") != "available" else "not accepting new runs"
+                warnings.append(f"action {aid}: worker {w} is {why} now; the action keeps its requirement and its child waits for {w} (no other worker can take it)")
+                return why
+            return None
+
+        def worker_effect(a, old):
+            """(worker, origin, effect) for action `a` against the stored row `old` (None: new). Refuses what the contract refuses."""
+            aid, rev_ = a["id"], rev
+            if not old or old["state"] == "superseded":
+                if a["has_worker"] and a["worker"]:
+                    return a["worker"], rev_, "set", resolve(aid, a["worker"])
+                return None, None, None, None
+            ow, oo = old.get("worker"), old.get("worker_origin")
+            ident = (old["kind"], old["node"], old["recipient"]) != (a["kind"], a["node"], a["recipient"])
+            if old["state"] == "scheduled":
+                if not a["has_worker"]:
+                    w, o, e = ow, oo, ("kept" if ow else None)
+                elif a["worker"] is None:
+                    w, o, e = None, (rev_ if ow else None), ("cleared" if ow else None)
+                elif a["worker"] == ow:
+                    w, o, e = ow, oo, "kept"
+                else:
+                    w, o, e = a["worker"], rev_, ("changed" if ow else "set")
+                if ident and w:
+                    raise PlanError(409, f"action {aid} requires worker {w} and this revision changes what it is (kind, recipient or delegate node); "
+                                         "a requirement belongs to one piece of work. Give the new piece a new action id with its own choice, and leave this one out (it is superseded).",
+                                    code="worker-identity", current={"kind": old["kind"], "node": old["node"], "recipient": old["recipient"], "worker": ow})
+                return w, o, e, (resolve(aid, w) if e in ("set", "changed") else None)
+            # claiming or later: frozen
+            if a["has_worker"] and (a["worker"] or None) != (ow or None):
+                raise PlanError(409, f"action {aid} is {old['state']} with worker {ow or '(none: the installation places it)'}; its choice froze when it was claimed. "
+                                     "Omit worker for it, or give replacement work a new action id with its own choice.", code="worker-frozen", current=ow)
+            return ow, oo, ("frozen" if ow else None), None
+
         with self.tx():
+            b0 = self.basis(run_key)
+            if expect and b0 != expect:
+                raise PlanError(409, "the schedule changed since the preview (a hand-over or a claim came in between); preview the plan again and hand over what it shows", code="stale-preview", basis=b0)
+            if dry:
+                effects["basis"] = b0
             prev = self.one("SELECT * FROM plans WHERE run_key=?", (run_key,))
             if prev and prev["revision"] and int(prev["revision"][1:]) > int(rev[1:]):
                 raise PlanError(409, f"the schedule already holds the plan of {prev['revision']}; {rev} is older", current=prev["revision"])
@@ -459,11 +539,13 @@ class Store:
                                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                                     (run_key, a["id"], a["kind"], a["node"], a["recipient"], rev, rev, "scheduled", json.dumps(a["trigger"]), a["due_at"],
                                      json.dumps(a["after"]), a["request"], a["expects"], a["next"], at, at))
-                    self.set_action(run_key, a["id"], can_wait=a["can_wait"], run_profile=a["run_profile"])
+                    w, o, e, un = worker_effect(a, None)
+                    self.set_action(run_key, a["id"], can_wait=a["can_wait"], run_profile=a["run_profile"], worker=w, worker_origin=o)
                     effects["scheduled"].append(a["id"])
                     ce = self._apply_awaits(run_key, a, rev, at, submitted, "scheduled")
                 elif old["state"] == "scheduled":
-                    self.set_action(run_key, a["id"], kind=a["kind"], node=a["node"], recipient=a["recipient"], revision=rev, trigger=a["trigger"],
+                    w, o, e, un = worker_effect(a, old)
+                    self.set_action(run_key, a["id"], worker=w, worker_origin=o, kind=a["kind"], node=a["node"], recipient=a["recipient"], revision=rev, trigger=a["trigger"],
                                     due_at=a["due_at"], after=a["after"], request=a["request"], expects=a["expects"], next=a["next"], note=None, can_wait=a["can_wait"],
                                     run_profile=a["run_profile"])   # while scheduled: set, changed, or omitted to follow the defaults
                     effects["updated"].append(a["id"])
@@ -476,6 +558,7 @@ class Store:
                         raise PlanError(409, f"action {a['id']} is {old['state']} with run_profile {old.get('run_profile') or '(none: the defaults)'}; "
                                              "its choice froze when it was claimed. Omit run_profile for it, or give replacement work a new action id with its own choice.",
                                         current=old.get("run_profile"))
+                    w, o, e, un = worker_effect(a, old)
                     self.set_action(run_key, a["id"], revision=rev, expects=a["expects"] or old["expects"], next=a["next"] or old["next"])
                     d = inflight_doc.get(a["id"])
                     if d and old["state"] in IN_FLIGHT:
@@ -484,11 +567,24 @@ class Store:
                     ce = self._apply_awaits(run_key, a, rev, at, submitted, old["state"])
                 for k, names in ce.items():
                     effects["checks"] += [{"action": a["id"], "event": n, "effect": k} for n in names]
+                if e:
+                    effects["workers"].append({"action": a["id"], "worker": w, "origin": o, "effect": e, **({"unavailable": un} if un else {})})
             self.db.execute("INSERT INTO revisions(run_key,revision,n,submitted_at,sha256,doc,effects) VALUES(?,?,?,?,?,?,?)",
                             (run_key, rev, int(rev[1:]), at, hashlib.sha256(text.encode()).hexdigest(), text, json.dumps(effects)))
             self.set_plan(run_key, status=status, revision=rev, uid=wfe_view.get("uid"))
+            if dry:
+                effects["actions"] = [{k: x.get(k) for k in ("id", "kind", "node", "recipient", "state", "run_profile", "worker", "worker_origin")} for x in self.actions(run_key)]
+                raise _Preview(effects)
         self.emit(run_key, f"plan.{rev}", {"status": status})
         return effects
+
+    def preview(self, doc, wfe_view, submitted=None, workers=None):
+        """What `submit` would do, checked the same way in the same transaction, then rolled back (ch-0012 p2)."""
+        try:
+            self.submit(doc, wfe_view, submitted, workers=workers, dry=True)
+        except _Preview as p:
+            return p.effects
+        raise PlanError(500, "the preview did not complete")
 
     # ---- claiming an action for delivery ---------------------------------------------------------
     def claim(self, run_key, aid, receipt):
@@ -510,6 +606,13 @@ class Store:
                 self.close_checks(run_key, aid, f"the action was superseded: {reason}", by)
                 return True
         return False
+
+
+class _Preview(Exception):
+    """Carries a preview's effects out of the transaction, which rolls back."""
+    def __init__(self, effects):
+        super().__init__("preview")
+        self.effects = effects
 
 
 class _Tx:

@@ -92,48 +92,99 @@ def request_text(run_key, a, rev):
             "Your final result returns through this run's ordinary completion, whatever became of the plan meanwhile; it is not a milestone.\n")
 
 
-def find_delegation(dels, a):
-    """The delegation this action's dispatch made: on its node, dispatched by signaller, newest first."""
-    mine = [d for d in dels if d.get("node") == a["node"] and (d.get("dispatched") or {}).get("by") == wfe.BY]
-    return mine[-1] if mine else None
+class Conflict(wfe.WfeError):
+    """A recorded delegation that is not what this action asked for (ch-0012 p2): never counted, never replaced here."""
+    def __init__(self, message, observed):
+        super().__init__(message, code="dispatch-conflict", transient=False)
+        self.observed = observed
+
+
+def find_delegation(ws, wf, run, a):
+    """The delegation this action's receipt made, by the parent's own record of that dispatch (ch-0012 p2), or None
+    when the parent recorded no dispatch under the receipt. Checked against the action: graph node, recipient, actor,
+    the original worker and run profile (each including its absence). Raises Conflict on a mismatch or an ambiguous
+    match, WfeError (transient) when the records cannot be read; neither ever authorizes another dispatch."""
+    hits = wfe.dispatch_of(ws, wf, run, a["receipt"])
+    if not hits:
+        return None
+    ids = sorted({h.get("delegation") for h in hits})
+    if len(ids) != 1 or not ids[0]:
+        raise Conflict(f"action {a['id']}: receipt {a['receipt']} is recorded on {len(ids)} delegations ({', '.join(map(str, ids))}) of {ws}/{wf}/{run}", {"dispatches": hits})
+    h = hits[0]
+    d = next((x for x in wfe.delegations(ws, wf, run) if x.get("id") == ids[0]), None)
+    if not d:
+        raise wfe.WfeError(f"the dispatch {h.get('uid') or ids[0]} under {a['receipt']} is recorded but its delegation is not listed yet", code="unlisted", transient=True)
+    tgt = d.get("target") or {}
+    got = {"uid": d.get("uid") or h.get("uid"), "node": d.get("node"), "recipient": f"{tgt.get('project')}/{tgt.get('workflow')}" if tgt.get("project") else None,
+           "by": (d.get("dispatched") or {}).get("by"), "worker": d.get("worker") or None, "run_profile": d.get("runProfile") or None}
+    want = {"node": a["node"], "recipient": a["recipient"], "by": wfe.BY, "worker": a.get("worker") or None, "run_profile": a.get("run_profile") or None}
+    bad = [k for k in want if (k != "recipient" or got["recipient"]) and got[k] != want[k]]
+    if bad:
+        raise Conflict(f"action {a['id']}: delegation {got['uid']} (receipt {a['receipt']}) records " + ", ".join(f"{k} {got[k] or '(none)'}" for k in bad)
+                       + ", but the action asks for " + ", ".join(f"{k} {want[k] or '(none)'}" for k in bad)
+                       + "; it was not counted as this action's delivery and nothing was dispatched again", {"recorded": got, "asked": want})
+    return d
+
+
+def node_word(snap, node):
+    st = snap["node_states"].get(node)
+    return f"node {node} is {st or 'not in the graph'}"
 
 
 def deliver_request(run_key, a, snap):
     ws, wf, run = split(run_key)
     receipt = a["receipt"]
-    S.signal(receipt, run_key, "dispatch", action=a["id"], revision=a["revision"], body=a["request"],
-             detail={"recipient": a["recipient"], "node": a["node"], "intended": a["trigger"], **({"run_profile": a["run_profile"]} if a.get("run_profile") else {})})
+    base = {"recipient": a["recipient"], "node": a["node"], "intended": a["trigger"], **({"run_profile": a["run_profile"]} if a.get("run_profile") else {}),
+            **({"worker": a["worker"]} if a.get("worker") else {})}
+    S.signal(receipt, run_key, "dispatch", action=a["id"], revision=a["revision"], body=a["request"], detail=base)
+    started = False
     try:
-        d = find_delegation(wfe.delegations(ws, wf, run), a)   # an already-issued receipt is reconciled, never repeated
+        d = find_delegation(ws, wf, run, a)                # an already-issued receipt is reconciled, never repeated
         if not d:
+            # ch-0012 p2: a constrained child needs a WFE that honours --node, known before the node is started.
+            if a.get("worker") and not wfe.supports_worker():
+                raise wfe.WfeError(f"the installed agdev core does not take `delegate request --node <worker>`, so worker {a['worker']} could not be required; "
+                                   "nothing was started or dispatched", code="worker-unsupported", transient=False)
             if snap["node_states"].get(a["node"]) != "running":
                 wfe.start_node(ws, wf, run, a["node"], receipt + ":start")
-            wfe.dispatch(ws, wf, run, a["node"], request_text(run_key, a, a["revision"]), receipt, run_profile=a.get("run_profile"))
-            d = find_delegation(wfe.delegations(ws, wf, run), a)
+                started = True
+            wfe.dispatch(ws, wf, run, a["node"], request_text(run_key, a, a["revision"]), receipt, run_profile=a.get("run_profile"), worker=a.get("worker"))
+            d = find_delegation(ws, wf, run, a)
         if not d:
-            raise wfe.WfeError("the dispatch was accepted but no delegation of the node is recorded yet", transient=True)
-        # agdev_core_redesign p12: fresh or reconciled, the recorded delegation carries the action's choice before it
-        # counts as delivered. A mismatch is a delivery failure; it is never repaired by dispatching again.
-        if (d.get("runProfile") or None) != (a.get("run_profile") or None):
-            raise wfe.WfeError(f"action {a['id']}: delegation {d.get('uid') or d.get('id')} records run profile "
-                               f"{d.get('runProfile') or '(none)'}, but the action asks for {a.get('run_profile') or '(none)'}; "
-                               "the delegation was not counted as this action's delivery and nothing was dispatched again "
-                               "(an older WFE may have ignored --run-profile)", transient=False)
+            raise wfe.WfeError("the dispatch was accepted but the run records no dispatch under its receipt yet", transient=True)
+    except Conflict as e:
+        S.signal_done(receipt, "failed", error=str(e), detail={**base, "conflict": e.observed})
+        S.set_action(run_key, a["id"], state="failed", error=str(e)[:1500], note="conflict: a recorded delegation differs from the action; both are kept")
+        S.emit(run_key, f"{a['id']}.dispatch-conflict", e.observed)
+        queue_wake(run_key, f"{receipt}:conflict", a["id"], "delivery-failed",
+                   f"Signal `{a['id']}` of your plan ({a['revision']}): WFE records a delegation under its receipt that is not what the action asked for.\n\n{e}\n\n"
+                   "What is recorded: the delegation above exists and is kept; signaller did not count it as this action and will not dispatch again or replace it. "
+                   f"Yours to decide: inspect it (agdev core delegate show {wf}/{run} <delegation>), then either use it or dispose of it, and give replacement work a new action id with its own choice. View: {view_url(run_key)}")
+        return
     except wfe.WfeError as e:
         S.signal_done(receipt, "pending" if e.transient else "failed", error=str(e))
         if e.transient:
             S.set_action(run_key, a["id"], error=str(e)[:600], tries=a["tries"] + 1,
-                         note="committed to delivery; WFE did not take it yet (retried every few seconds)")
+                         note="committed to delivery; WFE did not take it yet or could not be read (the same receipt is reconciled every few seconds; nothing is dispatched twice)")
             return
         S.set_action(run_key, a["id"], state="failed", error=str(e)[:1500])
+        st = snap["node_states"].get(a["node"])
+        if started:
+            try:
+                st = snapshot(run_key)["node_states"].get(a["node"])
+            except wfe.WfeError:
+                st = "running (as signaller started it; not read again)"
+        node_note = (f"Node {a['node']} is {st}" + (" (signaller started it for this dispatch; no delegation is bound to it — complete it or put it back to wait in your next revision, or leave it out to remove it)" if started or st == "running" else "") + ".")
         queue_wake(run_key, f"{receipt}:failed", a["id"], "delivery-failed",
-                   f"Signal `{a['id']}` of your plan ({a['revision']}) was due and could not be delivered to {a['recipient']}:\n\n{e}\n\n"
-                   f"Nothing was requested and signaller will not try again by itself. Decide what the plan does without it; a new attempt is a new action id in a revision. View: {view_url(run_key)}")
+                   f"Signal `{a['id']}` of your plan ({a['revision']}) was due and WFE refused its delivery to {a['recipient']}"
+                   + (f" on worker {a['worker']}" if a.get("worker") else "") + f":\n\n{e}\n\n"
+                   f"Recorded: the run holds no dispatch under receipt {receipt}, so no child exists for it. {node_note} signaller will not try again by itself. "
+                   f"Next: correct it with a new action id in a revision (with a valid worker, or without one), or decide the plan goes on without it. View: {view_url(run_key)}")
         return
     at = (d.get("dispatched") or {}).get("at") or now_iso()
     S.set_action(run_key, a["id"], state="dispatched", delegation=d["id"], delivered_at=at, child=d.get("child"), error=None, note=None)
-    S.signal_done(receipt, "delivered", detail={"recipient": a["recipient"], "node": a["node"], "intended": a["trigger"], "delegation": d.get("uid"), "dispatched": at})
-    S.emit(run_key, f"{a['id']}.dispatched", {"delegation": d["id"]}, at)
+    S.signal_done(receipt, "delivered", detail={**base, "delegation": d.get("uid"), "dispatched": at, "delegation_worker": d.get("worker")})
+    S.emit(run_key, f"{a['id']}.dispatched", {"delegation": d["id"], "uid": d.get("uid"), "worker": d.get("worker")}, at)
     for c in S.checks(run_key, a["id"], open_only=True):          # each outstanding check is bound to this dispatch
         S.set_check(run_key, a["id"], c["name"], dispatch=receipt, delegation=d.get("uid") or d["id"], child=d.get("child"))
         if c["base"] == "request":
@@ -190,6 +241,18 @@ def sync_in_flight(run_key, snap, acts):
         if d.get("child") and not a.get("child"):
             S.set_action(run_key, a["id"], child=d["child"])
             S.emit(run_key, f"{a['id']}.child-created", d["child"], d["child"].get("created"))
+        if d.get("child") and not (S.has_event(run_key, f"{a['id']}.placement-verified") or S.has_event(run_key, f"{a['id']}.placement-conflict")):
+            verify_binding(run_key, a, d)
+        refused = next((ev for ev in d.get("events", []) if ev.get("type") == "answer-refused" and not d.get("child")), None)
+        if refused and a["state"] == "dispatched" and S.emit(run_key, f"{a['id']}.request-refused", {"code": refused.get("code"), "text": (refused.get("text") or "")[:600], "uid": d.get("uid")}):
+            # ch-0012 p1/p2: WFE accepted the dispatch, then could not deliver it (e.g. the worker left the configuration).
+            # WFE already woke the parent with the refusal; signaller records it and sends no second wake.
+            S.set_action(run_key, a["id"], state="failed", note=None,
+                         error=f"WFE accepted delegation {d.get('uid')} and then refused its delivery ({refused.get('code') or 'refused'}): {(refused.get('text') or '')[:500]} "
+                               "No child exists. ponderer was told by WFE; the correction is: dispose of the delegation, then replacement work under a new action id with its own choice "
+                               "(signaller dispatches it; do not also dispatch it yourself).")
+            S.close_checks(run_key, a["id"], "WFE refused the delivery of the request; no child exists to report", "signaller")
+            continue
         waiting = [c for c in S.checks(run_key, a["id"], open_only=True) if c["state"] == "waiting" and c["base"] == "start"]
         if waiting and d.get("child"):                   # a check counted from the child's actual start: time awaiting admission is not the worker's
             started = child_started(d["child"])
@@ -228,6 +291,33 @@ def sync_in_flight(run_key, snap, acts):
                 S.signal_done(receipt, "pending" if e.transient else "failed", error=str(e)[:800])
                 if not e.transient:
                     S.set_action(run_key, a["id"], in_flight={**inf, "stop": {"failed": now_iso(), "error": str(e)[:400]}})
+
+
+def verify_binding(run_key, a, d):
+    """At the child's first binding (ch-0012 p2): its original `input.placement` is the action's choice, made by this
+    delegation (or, without a choice, no requirement). A later assignment does not change this proof. Unreadable: retried."""
+    ch = d["child"]
+    try:
+        rec = wfe.run_view(ch["workspace"], ch["workflow"], ch["run"]).get("record") or {}
+    except wfe.WfeError:
+        return
+    if not rec:
+        return
+    pl = (rec.get("input") or {}).get("placement") or None
+    uid = d.get("uid") or ""
+    got = (pl or {}).get("node")
+    want = a.get("worker") or None
+    ok = (got == want and (not want or uid in str((pl or {}).get("via") or ""))) if want else (not pl or uid not in str(pl.get("via") or ""))
+    fact = {"child": f"{ch['workspace']}/{ch['workflow']}/{ch['run']}", "uid": uid, "asked": want, "placement": pl, "executor": rec.get("executor")}
+    if ok:
+        S.emit(run_key, f"{a['id']}.placement-verified", fact)
+        return
+    if S.emit(run_key, f"{a['id']}.placement-conflict", fact):
+        S.set_action(run_key, a["id"], error=f"the child {fact['child']} was created with requirement {got or '(none)'} but the action asked for {want or '(none)'}; both are kept")
+        queue_wake(run_key, f"{a['receipt']}:placement", a["id"], "delivery-failed",
+                   f"Signal `{a['id']}` of your plan ({a['revision']}): its child {fact['child']} (delegation {uid}) was created requiring "
+                   f"{got or 'no worker'}, but the action asked for {want or 'no worker'}. The child is kept and signaller does nothing else with it. "
+                   f"Yours to decide whether it stands, or to dispose of it and plan replacement work under a new action id. View: {view_url(run_key)}")
 
 
 def child_started(child):
@@ -565,7 +655,47 @@ def loop():
 
 # ---- intake ------------------------------------------------------------------------------------
 
-def submit_plan(doc):
+CAPABILITIES = ["action.worker", "plan.preview", "plan.expect"]   # ch-0012 p2: what a producer may rely on
+
+
+def read_workers():
+    """This installation's workers for a new or changed `worker` (ch-0012 p2); a failed lookup refuses the choice."""
+    try:
+        return wfe.workers()
+    except wfe.WfeError as e:
+        raise PlanError(503, f"the installation's workers cannot be read ({e}); a new or changed worker cannot be checked, so nothing was changed. Try again.", code="worker-unverified")
+
+
+def action_rows(run_key):
+    return [{"id": a["id"], "state": a["state"], "due": due_date(a), "trigger": a["trigger"], "node": a["node"], "recipient": a["recipient"],
+             "run_profile": a.get("run_profile"), "worker": a.get("worker"), "worker_origin": a.get("worker_origin")} for a in S.actions(run_key)]
+
+
+def preview_plan(body):
+    """POST /api/plans/preview {plan, proposed?: {<node>: {project, workflow, instance?}}}: what a hand-over of `plan` would do,
+    checked like the real one against the held schedule and the graph as it would be after the proposed nodes are added.
+    Writes nothing. Its `basis` given back as `?expect=` makes the real hand-over refuse a schedule that changed since."""
+    if not isinstance(body, dict) or not isinstance(body.get("plan"), dict):
+        raise PlanError(400, "the body is {plan: <the plan document>, proposed?: {<node>: {project, workflow, instance?}}}")
+    doc, proposed = dict(body["plan"]), body.get("proposed") or {}
+    try:
+        snap = snapshot(str(doc.get("run", "")))
+    except wfe.WfeError as e:
+        raise PlanError(502 if e.transient else 404, f"the plan's run cannot be read from WFE: {e}")
+    snap = {**snap, "nodes": dict(snap["nodes"]), "node_states": dict(snap["node_states"])}
+    graph = []
+    for n, v in proposed.items():
+        if n not in snap["nodes"]:
+            snap["nodes"][n] = {"type": "delegate", **{k: v.get(k) for k in ("project", "workflow", "instance") if v.get(k)}}
+            snap["node_states"][n] = "proposed"
+            graph.append(n)
+    doc["revision"] = snap["revision"]                    # the graph edit gives it the next revision; the contract is checked against this one
+    eff = S.preview(doc, snap, workers=read_workers)
+    eff["warnings"] = [w for w in eff.get("warnings", []) if "is pending; start it" not in w]   # hand-over starts the nodes it adds
+    return {"ok": True, "preview": True, "run": doc["run"], "revision": snap["revision"], "graph_adds": graph, **eff}
+
+
+def submit_plan(doc, expect=None):
     if not isinstance(doc, dict):
         raise PlanError(400, "the body is the plan document (JSON object); see /help")
     try:
@@ -575,13 +705,12 @@ def submit_plan(doc):
     if snap["cancelled"]:
         raise PlanError(409, "the run is cancelled; a cancelled task schedules nothing")
     try:
-        effects = S.submit(doc, snap)
+        effects = S.submit(doc, snap, workers=read_workers, expect=expect)
     except PlanError as e:
         if e.detail.get("placement"):                    # the refused placement stays visible on the task: intended target and reason
             S.emit(doc["run"], f"placement.refused.{int(time.time())}", {"error": e.detail["error"], **e.detail["placement"], "revision": doc.get("revision")})
         raise
-    return {"ok": True, "run": doc["run"], "revision": doc["revision"], "view": view_url(doc["run"]), **effects,
-            "actions": [{"id": a["id"], "state": a["state"], "due": due_date(a), "trigger": a["trigger"]} for a in S.actions(doc["run"])]}
+    return {"ok": True, "run": doc["run"], "revision": doc["revision"], "view": view_url(doc["run"]), **effects, "actions": action_rows(doc["run"])}
 
 
 def report(plan, action, name, text, sender=None, update=False):
@@ -638,10 +767,20 @@ def child_facts(child):
     """Admission and execution of a child, read from its own record: what happened, beside what was intended."""
     out = {"run": f"{child['project']}/{child['workflow']}/{child['run']}", "url": wfe.run_url(child["workspace"], child["workflow"], child["run"]), "created": child.get("created")}
     try:
-        rec = wfe.run_view(child["workspace"], child["workflow"], child["run"]).get("record") or {}
+        view = wfe.run_view(child["workspace"], child["workflow"], child["run"])
+        rec = view.get("record") or {}
     except wfe.WfeError as e:
         out["unreadable"] = str(e)[:200]
         return out
+    # ch-0012 p2: where it must run and where it is placed now, from WFE's one placement calculation (P1), and the
+    # child's original requirement with its provenance. A worker id here is never the execution host.
+    pl = view.get("placement") or {}
+    ip = (rec.get("input") or {}).get("placement")
+    out["placement"] = {"original": ({k: ip.get(k) for k in ("node", "by", "at", "via")} if ip else None),
+                        "required": pl.get("required"), "constraint": pl.get("constraint"), "assigned": pl.get("node") or (rec.get("executor") or {}).get("node"),
+                        "source": pl.get("source"), "movable": pl.get("movable"), "revision": pl.get("revision"), "uncertain": pl.get("uncertain"),
+                        "assignments": [{k: x.get(k) for k in ("node", "previous", "at", "by", "via", "reason")} for x in (pl.get("assignments") or [])]} if (pl or ip) else None
+    out["host"] = (rec.get("executor") or {}).get("host")
     begins = [h for h in rec.get("history", []) if h.get("op") == "attempt.begin"]
     ends = [h for h in rec.get("history", []) if h.get("op") == "attempt.end"]
     out.update(attempts=len(begins), first_attempt=begins[0]["at"] if begins else None, last_attempt_end=ends[-1]["at"] if ends else None,
@@ -671,10 +810,61 @@ def child_facts(child):
     try:
         rc, o, _ = wfe.cli(["coordinate", "decisions", f"{child['workflow']}/{child['run']}", "--workspace", child["workspace"], "--json"], timeout=30)
         ds = json.loads(o).get("decisions", []) if rc == 0 else []
-        out["admission"] = [{"at": d["at"], "action": d["action"], "by": d["by"], "worker": d.get("worker"), "reason": d.get("reason"), "until": reconsideration(d.get("reconsider"))} for d in ds]
+        # ch-0012 p2: state, job and attempt are kept, so a refused, stale or permission-only decision is not read as admission.
+        out["admission"] = [{"id": d.get("id"), "at": d["at"], "action": d["action"], "by": d["by"], "worker": d.get("worker"), "reason": d.get("reason"), "until": reconsideration(d.get("reconsider")),
+                             "state": d.get("state"), "job": d.get("job"), "attempt": d.get("attempt"), "scope": d.get("scope"),
+                             "admits": admits(d)} for d in ds]
     except (wfe.WfeError, ValueError):
         out["admission"] = None
+    # Where each attempt actually ran: the applied start decision that admitted that attempt (attempt.begin names no worker).
+    by_attempt = {d["attempt"]: d.get("worker") for d in (out.get("admission") or []) if d.get("admits") and d.get("attempt")}
+    out["attempt_workers"] = [{"attempt": h.get("attempt"), "at": h["at"], "reason": h.get("reason"), "worker": by_attempt.get(h.get("attempt"))} for h in begins]
+    out["first_attempt_worker"] = out["attempt_workers"][0]["worker"] if begins else None
+    out["current_attempt_worker"] = out["attempt_workers"][-1]["worker"] if begins and out.get("open_attempt") else None
+    # agdev ch-0012 p4: a worker transfer of the child — WFE's own words for it (RunResponse.transfer.progress, or
+    # lastTransfer once closed); older or missing API data stays unknown. Read-only: the child stays bound as it is.
+    out["transfer"] = transfer_facts(view, rec, out.get("admission"))
+    # A legacy external wait: who holds it and its deadline as recorded; nothing triggers it automatically, and no
+    # assignment or permission is read as satisfying it.
+    out["external_waits"] = [{"node": n, "external": (w.get("on") or {}).get("external"), "holder": w.get("holder"), "deadline": w.get("deadline"), "reason": (w.get("reason") or "")[:200]}
+                             for n, x in (rec.get("nodes") or {}).items() for w in [x.get("wait") or {}] if x.get("state") == "waiting" and "external" in (w.get("on") or {})]
     return out
+
+
+def transfer_facts(view, rec, admission):
+    """The child's transfer as WFE presents it, with the distinct events: standing permission, job admission, claim,
+    begin and take-up. None when the child has none; {"unknown": …} when the API does not say (an older release)."""
+    t = view.get("transfer")
+    pr = (t or {}).get("progress") or view.get("lastTransfer")
+    hist = rec.get("history") or []
+    if not t and not pr:
+        if any(h.get("op") == "transfer.request" for h in hist):
+            return {"unknown": "the child has a transfer, but this WFE does not describe it (an older release)"}
+        return None
+    tid = (pr or t or {}).get("id")
+    events = []
+    for h in hist:
+        ch = (h.get("change") or {}).get("transfer")
+        if ch and ch[0] == tid:
+            kind = {"yielding": "requested", "yielded": "source ended", "uncertain": "source ended uncertain", "published": "source copy verified", "refused": "refused",
+                    "assigned": "assigned to the destination" if h.get("op") == "run.assign" else "destination ended before take-up", "launched": "destination attempt began",
+                    "taken-up": "taken up", "withdrawn": "withdrawn", "superseded": "retargeted", "cancelled": "cancelled"}.get(ch[2], ch[2])
+            events.append({"at": h.get("at"), "seq": h.get("seq"), "kind": kind, "by": h.get("by"), "attempt": h.get("attempt")})
+    since = next((e["at"] for e in events if e["kind"] == "requested"), None)
+    for d in admission or []:
+        if since and str(d.get("at") or "") >= since and d.get("action") == "start" and d.get("state") == "applied":
+            kind = "standing permission" if not d.get("job") and not d.get("attempt") else "job admitted" if d.get("job") and not d.get("attempt") else "claimed"
+            events.append({"at": d.get("at"), "seq": None, "kind": kind, "by": d.get("by"), "attempt": d.get("attempt"), "worker": d.get("worker"), "decision": d.get("id")})
+    events.sort(key=lambda e: str(e.get("at") or ""))
+    return {"id": tid, "node": (pr or {}).get("node"), "from": (pr or {}).get("from"), "to": (pr or {}).get("to"), "phase": (pr or {}).get("phase"), "since": (pr or {}).get("since"),
+            "open": (pr or {}).get("open"), "confirmed": (pr or {}).get("confirmed"), "blocker": (pr or {}).get("blocker"), "next": (pr or {}).get("next"), "trigger": (pr or {}).get("trigger"),
+            "events": events}
+
+
+def admits(d):
+    """A decision that admitted work: an applied start for a job or an attempt. A standing permission (no job, no attempt),
+    a refused or a stale decision admits nothing by itself."""
+    return d.get("action") == "start" and d.get("state") == "applied" and bool(d.get("job") or d.get("attempt"))
 
 
 def reconsideration(r):
@@ -733,7 +923,8 @@ def build_task(run_key):
         d = dmap.get(a.get("delegation") or "")
         child = (d or {}).get("child") or a.get("child")
         row = {k: a.get(k) for k in ("id", "kind", "node", "recipient", "state", "first_revision", "revision", "trigger", "after", "expects", "next", "note", "error",
-                                    "eligible_at", "claimed_at", "delivered_at", "receipt", "superseded", "in_flight", "delegation", "fence", "can_wait", "run_profile")}
+                                    "eligible_at", "claimed_at", "delivered_at", "receipt", "superseded", "in_flight", "delegation", "fence", "can_wait", "run_profile",
+                                    "worker", "worker_origin")}
         row["checks"] = []
         for c in S.checks(run_key, a["id"]):
             sig = milestone_signals(run_key, a["id"], c["name"])
@@ -749,6 +940,8 @@ def build_task(run_key):
         if d:
             evs = d.get("events", [])
             row["delegation_state"] = d.get("state")
+            row["delegation_uid"] = d.get("uid")
+            row["delegation_worker"] = d.get("worker")         # ch-0012 p2: the worker the delegation itself recorded (original choice)
             row["child_status"] = ((d.get("childNow") or {}).get("status") or {}).get("text")
             row["result"] = next(({"at": (e.get("child") or {}).get("at"), "text": e.get("text"), "taken_up": bool(e.get("takenUp"))} for e in reversed(evs) if e["type"] == "completed"), None)
             row["disposition"] = d.get("disposition")
@@ -765,9 +958,13 @@ def build_task(run_key):
             c = row["child"]
             timeline.append({"at": child.get("created"), "who": "WFE", "kind": "child created", "action": a["id"], "text": f"{c['run']} (queued for {c.get('node') or 'its node'})", "url": c["url"]})
             for dec in c.get("admission") or []:
-                timeline.append({"at": dec["at"], "who": dec["by"], "kind": f"admission: {dec['action']}", "action": a["id"], "text": f"{dec.get('worker') or ''} — {dec.get('reason') or ''}"})
-            if c.get("first_attempt"):
-                timeline.append({"at": c["first_attempt"], "who": c.get("node") or "worker", "kind": "work started", "action": a["id"], "text": f"first attempt of {c['run']}"})
+                timeline.append({"at": dec["at"], "who": dec["by"], "kind": f"admission: {dec['action']}" + ("" if dec.get("state") in (None, "applied") else f" ({dec['state']})")
+                                 + (" — standing permission" if dec["action"] == "start" and dec.get("state") == "applied" and not dec.get("admits") else ""), "action": a["id"], "text": f"{dec.get('worker') or ''} — {dec.get('reason') or ''}"})
+            for x in (c.get("placement") or {}).get("assignments") or []:
+                timeline.append({"at": x.get("at"), "who": x.get("by"), "kind": f"assigned to {x.get('node')}", "action": a["id"], "text": f"from {x.get('previous') or '?'} ({x.get('via') or ''}): {(x.get('reason') or '')[:300]}"})
+            for x in c.get("attempt_workers") or []:
+                timeline.append({"at": x["at"], "who": x.get("worker") or "worker (not recorded)", "kind": "work started" if x is c["attempt_workers"][0] else f"attempt ({x.get('reason') or 'again'})",
+                                 "action": a["id"], "text": f"attempt {x.get('attempt')} of {c['run']}" + (f" on {x['worker']}" if x.get("worker") else "")})
             for x in c.get("incidents") or []:
                 timeline.append({"at": x["at"], "who": c["run"], "kind": f"child held: {x['hold']}", "action": a["id"], "text": f"attempt {x.get('attempt')} ended without the work recorded"})
                 if x.get("lifted"):
@@ -775,13 +972,14 @@ def build_task(run_key):
                     timeline.append({"at": lf["at"], "who": lf.get("by"), "kind": "child continued" + (" by recovery" if lf["op"] == "run.recover" else ""), "action": a["id"],
                                      "text": (f"incident {lf['incident']}; " if lf.get("incident") else "") + (f"recovery run {lf['agent']}; " if lf.get("agent") else "") + lf.get("reason", ""), "url": lf.get("agent_url")})
             # Three waits, kept apart: behind ponderer's open turn (or a revision), awaiting admission, awaiting the worker.
-            start_dec = next((d for d in (c.get("admission") or []) if d["action"] == "start"), None)
+            start_dec = next((d for d in (c.get("admission") or []) if d.get("admits")), None)   # ch-0012 p2: an admission, not a standing permission
             secs = lambda x, y: round(parse_time(y) - parse_time(x)) if x and y else None
             row["timing"] = {"behind": [{"why": f["why"], "since": f["since"], "until": f.get("until"), "seconds": secs(f["since"], f.get("until"))} for f in (a.get("fence") or [])],
                              "due_to_request": secs(a.get("eligible_at"), a.get("delivered_at")),
                              "awaiting_admission": secs(child.get("created"), (start_dec or {}).get("at")),
                              "awaiting_worker": secs((start_dec or {}).get("at"), c.get("first_attempt")),
                              "request_to_start": secs(a.get("delivered_at"), c.get("first_attempt")),
+                             "admitted_at": (start_dec or {}).get("at"), "admitted_by_decision": (start_dec or {}).get("id"),
                              "deferred": [{"at": d["at"], "reason": d.get("reason"), "until": d.get("until"), "by": d.get("by")} for d in (c.get("admission") or []) if d["action"] == "defer"]}
             # What else warden admitted while this piece was queued or running (a short request beside the long task).
             end = c.get("last_attempt_end") if c.get("execution") in ("completed", "cancelled", "failed") else None
@@ -992,7 +1190,9 @@ def overview():
 
 HELP = """signaller schedule service
 
-POST /api/plans                     ponderer hands over the actionable portion of a plan revision (JSON; see src/schedule/README.md)
+POST /api/plans[?expect=<basis>]    ponderer hands over the actionable portion of a plan revision (JSON; see src/schedule/README.md)
+POST /api/plans/preview {plan, proposed?}   the same checks and effects, written nowhere; returns the basis for ?expect=
+GET  /api/capabilities              what this service supports (action.worker, plan.preview, plan.expect)
 GET  /api/plans                     plans held here
 GET  /api/tasks/<project>/<workflow>/<run>   one task: plan, actions, receipts, WFE facts, timeline, who owes what
 GET  /task/<project>/<workflow>/<run>        the same as a page
@@ -1054,6 +1254,8 @@ class H(BaseHTTPRequestHandler):
         def go():
             if path == "/health":
                 return self._send(200, {"ok": True, "trial": TRIAL, "plans": len(S.plans(active_only=True))})
+            if path == "/api/capabilities":
+                return self._send(200, {"capabilities": CAPABILITIES})
             if path in ("/help", "/api"):
                 return self._send(200, body=HELP.encode(), ctype="text/plain")
             if path in ("/", "/index.html"):
@@ -1100,7 +1302,9 @@ class H(BaseHTTPRequestHandler):
 
         def go():
             if u.path == "/api/plans":
-                return self._send(200, submit_plan(body_json()))
+                return self._send(200, submit_plan(body_json(), expect=qs.get("expect")))
+            if u.path == "/api/plans/preview":
+                return self._send(200, preview_plan(body_json()))
             if u.path == "/api/reports":
                 b = body_json() if (self.headers.get("Content-Type") or "").startswith("application/json") else {"text": raw}
                 return self._send(200, report(qs.get("plan") or b.get("plan"), qs.get("action") or b.get("action"), qs.get("name") or b.get("name"), b.get("text"), qs.get("from") or b.get("from"),

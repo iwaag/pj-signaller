@@ -74,6 +74,31 @@ installation or node: the services `todo` and `schedule` run on each installatio
   `scheduled` a revision may set, change or drop it; once claimed it is frozen: a later revision that omits it
   keeps it, and a different value is refused (409) — replacement work with another choice is a new action
   id. The action view shows it.
+- `worker` (optional, a request action only; ch-0012 p2): a **hard requirement** that the child this action
+  creates runs on that worker of this installation (`agdev core delegate request … --node <worker>`; ids as
+  `GET /api/workers` or `agdev core coordinate view` list them). It is not the delegate `node` (a node of the
+  plan's graph) and not `run_profile` (the child's model). A soft preference does not belong here: say it in
+  the request text, where it binds nobody. It changes nothing about recurring cycles, `--when-free`, priority,
+  milestones, profile defaults or WFE's placement policy; WFE stays the authority for placement, admission and
+  execution. Refused on a `wake` and on a delegate node to another installation (`placement-peer`). A worker this
+  installation does not have is refused (`worker-unknown`); a known worker that is offline or not accepting is
+  kept, with a warning: the work waits for it. When the workers cannot be read, a new or changed choice is
+  refused (`worker-unverified`, 503) rather than stored unchecked.
+
+  | Action state | `worker` omitted | `worker: "<id>"` | `worker: null` |
+  | --- | --- | --- | --- |
+  | New request | no requirement | validated and stored | no requirement |
+  | The same request, still `scheduled`, in a later revision | the saved choice is kept | validated and replaces it | cleared before the claim |
+  | `claiming` or later | the frozen choice is kept | accepted only if it is the original value (409 otherwise) | accepted only if there was none (409 otherwise) |
+  | Wake | no requirement | refused (400) | refused (400) |
+
+  A choice belongs to one piece of work: when the kind, the recipient or the delegate node of a constrained
+  action changes, the revision is refused (409 `worker-identity`) — give the new piece a new action id and
+  supersede or dispose of the old one as usual. The submitted document is recorded unchanged; the action and
+  the hand-over's answer carry the effective choice and its origin (`worker_origin`: the revision that set it).
+  Old rows and plans without the field are unconstrained; a legacy document's ignored key is never applied
+  retroactively. `GET /api/capabilities` lists `action.worker`, so a producer can tell a service that would
+  ignore the field.
 - Events this service records: `<action>.dispatched`, `.child-created`, `.completed`, `.failed`,
   `.cancelled`, `.judged`, `.delivered` (wake), `report.<action>.<name>`, `plan.<revision>`, and any
   name posted to `/api/events`.
@@ -156,6 +181,25 @@ action `claiming` under the receipt `signal:<run>:<action>:<revision>`. How long
 behind an open turn, a newer revision or a hold is recorded on it (`fence`: why, since, until) and shown
 apart from the time awaiting admission and the time awaiting the worker.
 
+The task view (ch-0012 p2) keeps placement and progress apart: the action's required worker and the plan
+revision that set it; the delegation's recorded worker; the child's requirement at creation (`input.placement`
+with its provenance), its current assignment, constraint and moves (WFE's `placement`); and where each attempt
+actually ran (the applied `start` decision that admitted that attempt — `attempt.begin` names no worker). The
+execution host is shown as a host, never as a worker. Times stay separate: intended, due, claimed, accepted
+dispatch, child created, admitted (an applied `start` for a job or an attempt; a standing permission, a refused
+or a stale decision admits nothing) and actually started; an admission time that cannot be established is
+shown as unknown.
+
+A child that moves its work to another worker (agdev ch-0012 p4) shows WFE's own words for the transfer
+(`RunResponse.transfer.progress`, or `lastTransfer` once it closed): source → target, phase and since when, the
+last confirmed effect, what it waits for, who moves next and what wakes it; then each event apart — requested,
+source ended, source copy verified, a standing permission, assigned, a job admitted, claimed, the destination
+attempt began, taken up. The child stays bound as it is (a move never rebinds the delegation), and the action's
+required worker, the current assignment and each attempt's worker stay separate. A WFE that does not describe
+the transfer (an older release) reads as unknown. A legacy external wait shows its recorded holder and deadline
+and that nothing triggers it automatically; no assignment or permission is read as satisfying it. The view only
+reads: a phase change wakes no parent (a refusal reaches the parent once, through WFE's needs-person path).
+
 How often a plan is read (idle_cost_watch p2). A pass reads the plan's run and its delegations from WFE,
 once each: the pass's decisions share that reading, and delivery reads the delegations again itself to
 reconcile its receipt. A plan is passed every `SCHEDULE_TICK` (5 s) while it has something to act on soon:
@@ -174,12 +218,31 @@ paragraph at the end. A short request never passes through here: it keeps its or
 warden also while ponderer's turn is open.
 
 - `request`: `agdev core run start <run> <node> --by signaller` (the node waits on signaller until then)
-  and `agdev core delegate request <run> <node> --by signaller --receipt <receipt> [--run-profile <name>]`
-  (the action's `run_profile`, only when set): an ordinary delegation of the plan's run. Fresh or
-  reconciled, the delegation found is checked to record the same `runProfile` before the action counts as
-  delivered; a mismatch fails the delivery (action and delegation named, ponderer told) and is never repaired
-  by dispatching again. The child is queued like any job; warden admits it. The child's questions and
+  and `agdev core delegate request <run> <node> --by signaller --receipt <receipt> [--run-profile <name>]
+  [--node <worker>]` (the claimed row's `run_profile` and `worker`, each only when set; the graph node stays
+  positional): an ordinary delegation of the plan's run. A constrained action first checks that the installed
+  `agdev core` takes `--node <worker>`; without it nothing is started and the delivery fails visibly
+  (`worker-unsupported`). The child is queued like any job; warden admits it. The child's questions and
   result reach ponderer by the ordinary relay.
+- **Which delegation is this action's** (ch-0012 p2): the parent's own history entry `delegation.dispatch`
+  under the action's receipt names it (id and UID); the newest delegation on the node is never taken for it.
+  Fresh, after a timeout or after a restart, the delegation found is checked for the graph node, the recipient,
+  the actor (signaller), the original `worker` and `runProfile` — each including its absence — before the
+  action counts as delivered. A read error is retried under the same receipt only; a mismatch or an ambiguous
+  match is a conflict: both observations are kept (signal detail, event `<action>.dispatch-conflict`), the
+  action is `failed`, ponderer is told once, and nothing is dispatched again or replaced.
+
+  | Evidence | What signaller does |
+  | --- | --- |
+  | WFE refused the dispatch for good (`node-unknown`, `placement-peer`, `copyless-remote`, …): no dispatch under the receipt | `failed`; ponderer told what was recorded (no child), the node's state (and that signaller started it, if so) and the correction: a new action id |
+  | Response lost, acceptance uncertain | the receipt is reconciled before any further effect; the action stays `claiming` and visible |
+  | A delegation under the receipt differs (worker, profile, node, recipient, actor), or `placement-conflict` | conflict, as above |
+  | Accepted, then refused at delivery (unbound `answer-refused`, e.g. the worker left) | recorded (`<action>.request-refused`), `failed`, no second wake (WFE woke ponderer); correction: dispose, then replacement work under a new action id — signaller dispatches it, ponderer does not also dispatch it |
+  | Bound child blocked for now (queued, deferred, held) | the child and its choice stay; the view and the checks name the fact and its owner |
+
+  At the child's first binding its original `input.placement` is checked once against the action's choice
+  and this delegation (`<action>.placement-verified` or `.placement-conflict`); a later assignment by
+  coordination or the owner never invalidates that proof. The signal's detail keeps the worker and the UID.
 - `wake`: `agdev core run instruct <run> --by signaller --receipt <receipt>`.
 - A retry (a restart, a refusal while an attempt is open) first looks for the delegation the
   receipt already made; the same receipt never makes a second child.

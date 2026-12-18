@@ -1185,9 +1185,10 @@ class Recurring:
             ch = a.get("child") or {}
             if a["state"] not in ("claiming", "dispatched") or not ch.get("run"):
                 if a["state"] in ("scheduled", "claiming"):
-                    out.append({"action": a["id"], "recipient": a["recipient"], "state": a["state"], "text": a.get("note") or f"scheduled ({json.dumps(a.get('trigger'))})"})
+                    out.append({"action": a["id"], "recipient": a["recipient"], "state": a["state"], "requires": a.get("worker"), "text": a.get("note") or f"scheduled ({json.dumps(a.get('trigger'))})"})
                 continue
-            row = {"action": a["id"], "recipient": a["recipient"], "state": a["state"], "child": f"{ch.get('project') or ch.get('workspace')}/{ch['workflow']}/{ch['run']}",
+            row = {"action": a["id"], "recipient": a["recipient"], "state": a["state"], "requires": a.get("worker"),   # ch-0012 p2: the action's required worker (None: none)
+                   "child": f"{ch.get('project') or ch.get('workspace')}/{ch['workflow']}/{ch['run']}",
                    "child_url": wfe.run_url(ch["workspace"], ch["workflow"], ch["run"])}
             try:
                 o = self.observe(f"{ch['workspace']}/{ch['workflow']}/{ch['run']}")
